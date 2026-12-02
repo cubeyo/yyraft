@@ -1,0 +1,1471 @@
+#!/usr/bin/env python3
+"""Orchestrate and interactively manage a simple_node cluster.
+
+The root directory is fixed to simple_cluster_env under the CWD:
+
+    simple_cluster_env/
+        cluster.json                 cluster metadata (binary path, ports, node table, next nonce)
+        <node_id>/                   dir name = hexlify(sha256(compressed pubkey)), the NodeId
+            key.bin                  32-byte secp256k1 private key
+            yyraft.sock              this node's HTTP unix socket
+            node.pid                 this node's PID
+            node.log                 this node's stdout/stderr
+            peer_db.json             the p2p neighbour db
+            data/                    raft run dir (segment/ and journal_uc/ are created by the node itself)
+
+A node's socket uses the relative path yyraft.sock: sun_path in a unix socket is only 108 bytes and
+node_id is 64 characters, so an absolute path easily runs over the limit. The child's cwd is its own
+directory and the script also connects with the root as cwd, so both sides resolve to the same file.
+
+Depends only on the standard library plus cryptography (deriving the compressed pubkey from the private key is what makes the NodeId computable).
+"""
+
+import argparse
+import concurrent.futures
+import hashlib
+import http.client
+import json
+import os
+import secrets
+import shutil
+import signal
+import socket
+import string
+import subprocess
+import sys
+import threading
+import time
+
+try:
+    from cryptography.hazmat.primitives.asymmetric import ec
+except ImportError:
+    sys.exit("缺少依赖: 请先安装 cryptography (pip3 install cryptography)")
+
+ROOT_NAME = "simple_cluster_env"
+CONFIG_NAME = "cluster.json"
+SOCK_NAME = "yyraft.sock"
+PID_NAME = "node.pid"
+LOG_NAME = "node.log"
+GENESIS_TOOL_NAME = "make_genesis"
+
+DEFAULT_PORT_BASE = 7100
+BOOT_TIMEOUT_SECONDS = 15.0
+HTTP_TIMEOUT_SECONDS = 5.0
+# the code /raft/get_tx answers when the index is absent, i.e. ErrCode::NotFound: that means this node
+# has no such record, so the comparison may skip it. Any other code (IOError, DataCorrupt) means the node could not answer, which must not be treated as a skip
+ERR_NOT_FOUND = 3
+# how many lines of each anomaly class a consistency check prints at most; the rest is only counted
+MAX_REPORT_ITEMS = 20
+# while feeding concurrently a single request queues waiting for the leader to persist, and 5s is not enough
+FLOOD_REQUEST_TIMEOUT_SECONDS = 30.0
+# content of each op: a 20-byte random string. encoded is an opaque string to a node, simple_node hands it
+# straight to UserNode::apply(encoded), so only the byte count is stated here, never an encoding
+OP_CONTENT_BYTES = 20
+OP_ALPHABET = string.ascii_letters + string.digits
+
+
+# ---------------------------------------------------------------------------
+# small helpers
+# ---------------------------------------------------------------------------
+
+def fail(message):
+    print(f"错误: {message}")
+    sys.exit(1)
+
+
+def derive_identity(seckey):
+    """derive the 33-byte compressed pubkey from a 32-byte private key, plus the sha256 that serves as the NodeId."""
+    scalar = int.from_bytes(seckey, "big")
+    if scalar == 0:
+        raise ValueError("私钥标量不能为 0")
+    private_key = ec.derive_private_key(scalar, ec.SECP256K1())
+    numbers = private_key.public_key().public_numbers()
+    prefix = b"\x02" if numbers.y % 2 == 0 else b"\x03"
+    pubkey = prefix + numbers.x.to_bytes(32, "big")
+    return pubkey, hashlib.sha256(pubkey).digest()
+
+
+def find_binary(explicit):
+    candidates = [explicit] if explicit else [
+        "build/demo/simple_node",
+        "build/simple_node",
+        "demo/simple_node",
+        "simple_node",
+    ]
+    for candidate in candidates:
+        path = os.path.abspath(candidate)
+        if os.path.isfile(path) and os.access(path, os.X_OK):
+            return path
+    fail("找不到 simple_node，请用 --binary 指定路径")
+
+
+def find_genesis_tool(binary):
+    # same build tree as simple_node: build/demo/simple_node -> build/tools/make_genesis
+    sibling = os.path.abspath(os.path.join(os.path.dirname(binary), "..", "tools", GENESIS_TOOL_NAME))
+    candidates = [
+        sibling,
+        "build/tools/make_genesis",
+        "build/make_genesis",
+        "tools/make_genesis",
+    ]
+    for candidate in candidates:
+        path = os.path.abspath(candidate)
+        if os.path.isfile(path) and os.access(path, os.X_OK):
+            return path
+    # a missing tool does not affect starting or querying, it only makes the create-genesis entry unusable
+    return None
+
+
+def port_is_free(port):
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        try:
+            probe.bind(("127.0.0.1", port))
+            return True
+        except OSError:
+            return False
+
+
+def process_alive(pid):
+    if not pid:
+        return False
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+
+    # a process that exited but was not yet waited on by its parent is a zombie: kill(pid, 0) still succeeds
+    # although it no longer runs. Stopping the cluster without telling these apart reports stopped as not-exited
+    try:
+        with open(f"/proc/{pid}/stat", "r", encoding="utf-8", errors="replace") as handle:
+            state = handle.read().rsplit(")", 1)[-1].split()[0]
+    except (OSError, IndexError):
+        return True
+    return state != "Z"
+
+
+def read_pid_file(path):
+    if not os.path.isfile(path):
+        return None
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            return int(handle.read().strip())
+    except (OSError, ValueError):
+        return None
+
+
+def render_table(headers, rows):
+    widths = [len(header) for header in headers]
+    for row in rows:
+        for i, cell in enumerate(row):
+            widths[i] = max(widths[i], len(str(cell)))
+
+    line = "  ".join(header.ljust(widths[i]) for i, header in enumerate(headers))
+    print(line)
+    print("  ".join("-" * width for width in widths))
+    for row in rows:
+        print("  ".join(str(cell).ljust(widths[i]) for i, cell in enumerate(row)))
+
+
+def short(text, keep=8):
+    return text[:keep] if text else "-"
+
+
+def shorten(text, keep=100):
+    """truncate a long string for reporting, with an ellipsis when it exceeds the limit."""
+    text = str(text)
+    return text if len(text) <= keep else text[:keep] + "..."
+
+
+def ask_positive_int(prompt):
+    """read a positive integer; empty input, non-numeric or <=0 all count as giving up."""
+    text = input(prompt).strip()
+    if not text:
+        print("没有输入，放弃")
+        return None
+    try:
+        value = int(text)
+    except ValueError:
+        print(f"不是整数: {text}")
+        return None
+    if value <= 0:
+        print("必须大于 0")
+        return None
+    return value
+
+
+def random_op_content():
+    """generate OP_CONTENT_BYTES characters drawn from OP_ALPHABET.
+
+    ask the kernel for all the bytes at once and then map them, rather than secrets.choice per character: the
+    latter costs a getrandom(2) for every character, so 20 characters are 20 syscalls, which while feeding
+    transactions is dearer than the HTTP itself (measured at just over a third of the client CPU). The distribution bias from taking the modulus is meaningless for op content.
+    """
+    return "".join(OP_ALPHABET[b % len(OP_ALPHABET)]
+                   for b in secrets.token_bytes(OP_CONTENT_BYTES))
+
+
+class UnixHTTPConnection(http.client.HTTPConnection):
+    """send an HTTP request over a unix socket."""
+
+    def __init__(self, sock_path, timeout=HTTP_TIMEOUT_SECONDS):
+        super().__init__("localhost", timeout=timeout)
+        self._sock_path = sock_path
+
+    def connect(self):
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(self.timeout)
+        sock.connect(self._sock_path)
+        self.sock = sock
+
+
+def http_json(sock_path, method, path, payload=None, timeout=HTTP_TIMEOUT_SECONDS):
+    conn = UnixHTTPConnection(sock_path, timeout)
+    try:
+        body = None if payload is None else json.dumps(payload).encode()
+        headers = {"Content-Type": "application/json"} if body is not None else {}
+        conn.request(method, path, body=body, headers=headers)
+        response = conn.getresponse()
+        raw = response.read()
+        return response.status, (json.loads(raw) if raw else None)
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------------------
+# cluster
+# ---------------------------------------------------------------------------
+
+class Cluster:
+    def __init__(self, root, binary, port_base, count, genesis_tool=None):
+        self.root = root              # absolute path
+        self.binary = binary          # absolute path
+        self.port_base = port_base
+        self.count = count
+        self.genesis_tool = genesis_tool  # absolute path, None when the tool is not found
+        self.config_path = os.path.join(root, CONFIG_NAME)
+        self.meta = None
+
+    # ---- metadata ---------------------------------------------------------
+
+    def load(self):
+        if not os.path.isfile(self.config_path):
+            return None
+        with open(self.config_path, "r", encoding="utf-8") as handle:
+            return json.load(handle)
+
+    def save(self):
+        with open(self.config_path, "w", encoding="utf-8") as handle:
+            json.dump(self.meta, handle, indent=2)
+            handle.write("\n")
+
+    def provision(self, reset):
+        os.makedirs(self.root, exist_ok=True)
+
+        existing = self.load()
+        if existing and reset:
+            # node processes are only stopped through menu item 10. Removing directories here would turn a running
+            # node into an orphan with no cwd and leave a socket nobody can connect to, so refuse while a process lives
+            running = []
+            for node in existing["nodes"]:
+                pid = read_pid_file(os.path.join(self.root, node["node_id"], PID_NAME))
+                if process_alive(pid):
+                    running.append((node["index"], pid))
+            if running:
+                detail = ", ".join(f"[{index}] pid {pid}" for index, pid in running)
+                fail(f"还有节点在运行（{detail}）；先运行本脚本用菜单 10 停掉，再 --reset")
+
+            try:
+                answer = input(f"{self.root} 已存在 {existing['count']} 个节点，删除并重建？输入 yes 确认: ")
+            except (EOFError, KeyboardInterrupt):
+                print()
+                fail("已取消")
+            if answer.strip() != "yes":
+                fail("已取消")
+            shutil.rmtree(self.root)
+            os.makedirs(self.root, exist_ok=True)
+            existing = None
+
+        if existing:
+            if existing["count"] != self.count:
+                fail(f"已有集群是 {existing['count']} 个节点，与本次的 {self.count} 不一致；"
+                     f"用 --reset 重建，或者删掉 {self.root}")
+            for node in existing["nodes"]:
+                key_path = os.path.join(self.root, node["node_id"], "key.bin")
+                if not os.path.isfile(key_path):
+                    fail(f"节点目录缺少私钥: {key_path}")
+            existing["binary"] = self.binary
+            existing["port_base"] = self.port_base
+            self.meta = existing
+            self.save()
+            print(f"复用已有集群: {self.root} ({self.count} 个节点)")
+            return
+
+        nodes = []
+        used_ports = set()
+        for index in range(self.count):
+            seckey = os.urandom(32)
+            pubkey, node_id = derive_identity(seckey)
+            node_id_hex = node_id.hex()
+
+            port = self.port_base + index
+            while port in used_ports or not port_is_free(port):
+                port += 1
+            used_ports.add(port)
+
+            node_dir = os.path.join(self.root, node_id_hex)
+            os.makedirs(os.path.join(node_dir, "data"), exist_ok=True)
+            with open(os.path.join(node_dir, "key.bin"), "wb") as handle:
+                handle.write(seckey)
+
+            nodes.append({
+                "index": index,
+                "node_id": node_id_hex,
+                "pubkey": pubkey.hex(),
+                "port": port,
+            })
+
+        self.meta = {
+            "version": 1,
+            "count": self.count,
+            "binary": self.binary,
+            "port_base": self.port_base,
+            "next_nonce": 1,
+            "nodes": nodes,
+        }
+        self.save()
+
+        print(f"新建集群: {self.root}")
+        for node in nodes:
+            print(f"  [{node['index']}] node_id={node['node_id']}")
+            print(f"      pubkey ={node['pubkey']}")
+            print(f"      port   ={node['port']}")
+
+    # ---- paths --------------------------------------------------------------
+
+    def nodes(self):
+        return self.meta["nodes"]
+
+    def node_dir(self, node):
+        return os.path.join(self.root, node["node_id"])
+
+    def sock_path(self, node):
+        # relative to the root: the script's cwd is the root, which keeps the absolute path under the sun_path limit
+        return os.path.join(node["node_id"], SOCK_NAME)
+
+    def pid_path(self, node):
+        return os.path.join(self.node_dir(node), PID_NAME)
+
+    def read_pid(self, node):
+        return read_pid_file(self.pid_path(node))
+
+    # ---- processes ----------------------------------------------------------
+
+    def launch_node(self, node):
+        """start the node process and write its pid file; the caller guarantees it is not currently running."""
+        nodes = self.nodes()
+        node_dir = self.node_dir(node)
+        os.makedirs(os.path.join(node_dir, "data"), exist_ok=True)
+
+        command = [
+            self.binary,
+            "--port", str(node["port"]),
+            "--seckey-file", "key.bin",
+            "--http-sock-file", SOCK_NAME,
+            "--peer-db-file", "peer_db.json",
+        ]
+        for other in nodes:
+            # each pair is only dialled by the lower-numbered side: both dialling the same peer at once trips the
+            # duplicate-connection detection, each side then cleans one up and nothing is left
+            if other["index"] > node["index"]:
+                command += ["--initial-peer", f"127.0.0.1:{other['port']}"]
+
+        log_path = os.path.join(node_dir, LOG_NAME)
+        log_handle = open(log_path, "ab")
+        try:
+            process = subprocess.Popen(
+                command,
+                cwd=node_dir,
+                stdout=log_handle,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+        finally:
+            log_handle.close()
+
+        with open(self.pid_path(node), "w", encoding="utf-8") as handle:
+            handle.write(f"{process.pid}\n")
+
+        return process.pid
+
+    def start(self):
+        nodes = self.nodes()
+        started = []
+        already = []
+
+        for node in nodes:
+            pid = self.read_pid(node)
+            if process_alive(pid):
+                already.append((node, pid))
+                continue
+
+            pid = self.launch_node(node)
+            started.append(node)
+            print(f"[{node['index']}] 启动 pid {pid}，port {node['port']}")
+
+        if already:
+            print("已在运行: " + ", ".join(f"[{node['index']}] pid {pid}" for node, pid in already))
+        if not started:
+            print("没有需要启动的节点")
+
+        # already-running ones are waited on too: starting everything has to be able to answer are they all up now
+        if self.wait_until_ready(nodes):
+            print(f"全部 {len(nodes)} 个节点已就绪")
+
+    def start_one(self):
+        node = self.pick_node()
+        if not node:
+            print("已取消")
+            return
+
+        pid = self.read_pid(node)
+        if process_alive(pid):
+            print(f"[{node['index']}] 已在运行，pid {pid}，忽略")
+            return
+
+        pid = self.launch_node(node)
+        print(f"[{node['index']}] 启动 pid {pid}，port {node['port']}")
+        if self.wait_until_ready([node]):
+            print(f"[{node['index']}] 已就绪")
+
+    def wait_until_ready(self, nodes):
+        """wait until every inbound node answers /raft/status; returns whether all of them came up."""
+        pending = {node["node_id"]: node for node in nodes}
+        failed = []
+        deadline = time.time() + BOOT_TIMEOUT_SECONDS
+
+        while pending and time.time() < deadline:
+            for node_id in list(pending):
+                node = pending[node_id]
+                pid = self.read_pid(node)
+                if not process_alive(pid):
+                    print(f"[{node['index']}] 进程已退出，日志末尾:")
+                    self.tail_log(node, 5)
+                    failed.append(node)
+                    del pending[node_id]
+                    continue
+                try:
+                    status, _ = http_json(self.sock_path(node), "GET", "/raft/status", timeout=1.0)
+                except (OSError, http.client.HTTPException):
+                    continue
+                if status == 200:
+                    print(f"[{node['index']}] 就绪")
+                    del pending[node_id]
+            if pending:
+                time.sleep(0.2)
+
+        if pending:
+            for node in pending.values():
+                print(f"[{node['index']}] 在 {BOOT_TIMEOUT_SECONDS:.0f} 秒内没有响应，日志末尾:")
+                self.tail_log(node, 5)
+
+        return not pending and not failed
+
+    def tail_log(self, node, lines):
+        path = os.path.join(self.node_dir(node), LOG_NAME)
+        if not os.path.isfile(path):
+            print("  (没有日志)")
+            return
+        with open(path, "r", encoding="utf-8", errors="replace") as handle:
+            content = handle.readlines()
+        for line in content[-lines:]:
+            print(f"  {line.rstrip()}")
+
+    def stop_all(self):
+        for node in self.nodes():
+            pid = self.read_pid(node)
+            if not process_alive(pid):
+                continue
+            try:
+                os.kill(pid, signal.SIGTERM)
+                print(f"[{node['index']}] 已发送 SIGTERM 给 pid {pid}")
+            except OSError as err:
+                print(f"[{node['index']}] 停止失败: {err}")
+
+    def stop_node(self, node, timeout=5.0):
+        """stop one node and wait for it to really exit; the other nodes are unaffected."""
+        pid = self.read_pid(node)
+        if not process_alive(pid):
+            print(f"[{node['index']}] 没有在运行")
+            return
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError as err:
+            print(f"[{node['index']}] 停止失败: {err}")
+            return
+        print(f"[{node['index']}] 已发送 SIGTERM 给 pid {pid}")
+
+        deadline = time.time() + timeout
+        while time.time() < deadline and process_alive(pid):
+            time.sleep(0.2)
+        if process_alive(pid):
+            print(f"[{node['index']}] 没有在 {timeout:.0f} 秒内退出（pid {pid}）")
+        else:
+            print(f"[{node['index']}] 已停止")
+
+    # ---- genesis segment ----------------------------------------------------
+
+    def create_genesis(self):
+        """write an index-0 segment for the chosen node, so it has an initial state to load.
+
+        every node's genesis segment is identical, so writing one node is enough and the rest sync it from peers once they start.
+        """
+        if not self.genesis_tool:
+            print(f"找不到 {GENESIS_TOOL_NAME}，请先构建:")
+            print("  cmake -S . -B build && cmake --build build --target make_genesis")
+            return
+
+        nodes = self.nodes()
+
+        running = [node for node in nodes if process_alive(self.read_pid(node))]
+        if running:
+            print("还有节点在运行，先停掉（菜单 10）再重建创世段:")
+            for node in running:
+                print(f"  [{node['index']}] pid {self.read_pid(node)}")
+            return
+
+        # the genesis witness set has to be odd, and the leader is part of it
+        if len(nodes) % 2 == 0:
+            print(f"节点数是偶数（{len(nodes)}），而创世段的见证者必须是奇数；")
+            print("请用奇数个节点（例如 3 或 5）启动这个集群")
+            return
+
+        leader = nodes[0]
+        witnesses = ",".join(node["pubkey"] for node in nodes)
+        # SegmentHelper::segment_dir_name(0): segment_ plus a 20-digit decimal index
+        segment_name = "segment_00000000000000000000"
+
+        print("节点列表（已有创世段的节点会标出来）:")
+        for node in nodes:
+            has_segment = os.path.isdir(os.path.join(self.node_dir(node), "data", "segment", segment_name))
+            print(f"  {node['index']}) {short(node['node_id'], 16)}  port={node['port']}"
+                  f"  {'已有创世段' if has_segment else ''}")
+
+        answer = input(f"给哪些节点创建创世段？（默认 {leader['index']}，多个用逗号隔开）: ")
+        if answer.strip():
+            targets = self.pick_nodes(answer)
+            if targets is None:
+                return
+        else:
+            targets = [leader]
+
+        print(f"leader    [{leader['index']}] {leader['pubkey']}")
+        print(f"witnesses {len(nodes)} 个")
+        print(f"写入节点  {', '.join(str(node['index']) for node in targets)}")
+
+        existing = [
+            node for node in targets
+            if os.path.isdir(os.path.join(self.node_dir(node), "data", "segment", segment_name))
+        ]
+        if existing:
+            print(f"{len(existing)} 个选中的节点已经有创世段（连同目录下的其它数据）")
+            answer = input("删除各自的 data/ 后重建？[y/N] ").strip().lower()
+            if answer != "y":
+                print("已取消")
+                return
+
+        for node in targets:
+            data_dir = os.path.join(self.node_dir(node), "data")
+            if os.path.isdir(data_dir):
+                shutil.rmtree(data_dir)
+            os.makedirs(data_dir)
+
+            command = [
+                self.genesis_tool,
+                "--data-dir", data_dir,
+                "--leader", leader["pubkey"],
+                "--witness", witnesses,
+            ]
+            result = subprocess.run(command, capture_output=True, text=True)
+            if result.returncode != 0:
+                detail = (result.stderr or result.stdout).strip()
+                print(f"[{node['index']}] 生成失败: {detail}")
+                return
+            print(f"[{node['index']}] 创世段已写入 data/segment/{segment_name}")
+
+        print(f"完成：{len(targets)} 个节点有了创世段")
+        missing = [node for node in nodes if node not in targets]
+        if missing:
+            # this is not a limit of the script: an empty node cannot currently fetch the index-0 segment.
+            # raft.cpp choose_peer_to_fetch_segment() requires largest_segment_index > 0, and a node holding only the
+            # genesis segment has exactly 0 there, so it can never be chosen as the peer to fetch from
+            print(f"注意：{', '.join(str(node['index']) for node in missing)} 号节点没有创世段。")
+            print("      当前实现里空节点会停在未初始化状态（FetchSegmentForEmptySegmentManager 选不到")
+            print("      index 0 的对端），需要的话给它们也写一份创世段")
+
+    # ---- queries ------------------------------------------------------------
+
+    def status(self, node, timeout=HTTP_TIMEOUT_SECONDS):
+        return http_json(self.sock_path(node), "GET", "/raft/status", timeout=timeout)
+
+    def p2p_status(self, node, timeout=HTTP_TIMEOUT_SECONDS):
+        return http_json(self.sock_path(node), "GET", "/p2p/status", timeout=timeout)
+
+    def find_leader(self):
+        """returns (node, raft_status_body); (None, None) when there is no initialised leader."""
+        for node in self.nodes():
+            try:
+                status, body = self.status(node, timeout=2.0)
+            except (OSError, http.client.HTTPException):
+                continue
+            if status != 200 or not body:
+                continue
+            data = body.get("data") or {}
+            state = data.get("state") or {}
+            if state.get("initialized") and state.get("leader") == data.get("pubkey"):
+                return node, body
+        return None, None
+
+    def pick_node(self):
+        nodes = self.nodes()
+        print("节点列表:")
+        for node in nodes:
+            print(f"  {node['index']}) node_id={short(node['node_id'], 16)}  pubkey={short(node['pubkey'], 16)}"
+                  f"  port={node['port']}")
+        answer = input("选择节点（序号或 node_id 前缀）: ").strip()
+        if not answer:
+            return None
+        return self.match_node(answer)
+
+    def match_node(self, token):
+        for node in self.nodes():
+            if token == str(node["index"]):
+                return node
+        for node in self.nodes():
+            if node["node_id"].startswith(token):
+                return node
+        return None
+
+    def pick_nodes(self, answer):
+        """parse "0,2" or "0 2" into a node list; returns None on any unrecognised entry other than empty ones."""
+        picked = []
+        for token in answer.replace(" ", ",").split(","):
+            token = token.strip()
+            if not token:
+                continue
+            node = self.match_node(token)
+            if not node:
+                print(f"没有匹配的节点: {token}")
+                return None
+            if node not in picked:
+                picked.append(node)
+        if not picked:
+            print("没有选择任何节点")
+            return None
+        return picked
+
+    # ---- menu actions -----------------------------------------------------
+
+    def show_all(self):
+        headers = ["IDX", "NODE", "PORT", "PID", "STATE", "INIT", "LEADER", "WIT",
+                   "INDEX", "HEARTBEAT", "CACHE", "SEGMENTS", "PEERS"]
+        rows = []
+        initialized_count = 0
+
+        for node in self.nodes():
+            pid = self.read_pid(node)
+            alive = process_alive(pid)
+            body = None
+            if alive:
+                try:
+                    status, body = self.status(node, timeout=2.0)
+                    if status != 200:
+                        body = None
+                except (OSError, http.client.HTTPException):
+                    body = None
+
+            if not alive:
+                state_label = "DEAD"
+            elif body is None:
+                state_label = "NOSOCK"
+            else:
+                state_label = "RUN"
+
+            data = (body or {}).get("data") or {}
+            state = data.get("state") or {}
+            initialized = bool(state.get("initialized"))
+            if initialized:
+                initialized_count += 1
+
+            pubkey = data.get("pubkey", "")
+            is_witness = pubkey in (state.get("witnesses") or [])
+
+            # the leader is only reported once the state machine is set up; the table only carries a
+            # prefix, the full 66 hex chars are available through menu 2
+            leader = state.get("leader") or ""
+            if not leader:
+                leader_text = "-"
+            elif leader == pubkey:
+                leader_text = f"{short(leader, 6)} (self)"
+            else:
+                leader_text = short(leader, 6)
+
+            heartbeat = data.get("leader_hb") or {}
+            if heartbeat.get("timestamp"):
+                stamp = time.strftime("%H:%M:%S", time.localtime(heartbeat["timestamp"] / 1000.0))
+                heartbeat_text = f"{stamp}@{short(heartbeat.get('signer', ''), 6)}"
+            else:
+                heartbeat_text = "-"
+
+            # <entries>/<smallest_index>-<largest_index>: the entry count alone does not say which
+            # window of the log the cache is holding
+            cache = data.get("cache") or {}
+            smallest = cache.get("smallest_index")
+            largest = cache.get("largest_index")
+            if smallest is None or largest is None:
+                cache_window = "-"
+            else:
+                cache_window = f"{smallest}-{largest}"
+            cache_text = f"{cache.get('size', 0)}/{cache_window}"
+
+            # a segment's window runs from the snapshot it starts at to its journal's last index;
+            # the newest segment is the one being written to, so it is the one the table carries
+            segment_list = (data.get("segments") or {}).get("segments") or []
+            if not segment_list:
+                segments_text = "-"
+            else:
+                latest = max(segment_list, key=lambda item: item.get("index") or 0)
+                snapshot_index = latest.get("index")
+                last_index = (latest.get("journal") or {}).get("last_index")
+                head = snapshot_index if snapshot_index is not None else "-"
+                # a segment whose journal is not open yet has no upper end to report
+                segments_text = f"{head}-{last_index if last_index is not None else '?'}"
+
+            rows.append([
+                node["index"],
+                short(node["node_id"]),
+                node["port"],
+                pid if alive else "-",
+                state_label,
+                "yes" if initialized else "no",
+                leader_text,
+                "yes" if is_witness else "-",
+                state.get("index", "-"),
+                heartbeat_text,
+                cache_text,
+                segments_text,
+                len(data.get("peers") or []),
+            ])
+
+        render_table(headers, rows)
+
+        if initialized_count == 0:
+            print()
+            print("提示: 所有节点都还没有初始化。simple_node 没有创世段的自举入口，")
+            print("      节点会停在等待快照的状态，不会产生 leader 或心跳。")
+
+    def show_one(self):
+        node = self.pick_node()
+        if not node:
+            return
+
+        try:
+            status, body = self.status(node)
+        except (OSError, http.client.HTTPException) as err:
+            print(f"请求失败: {err}")
+            return
+        if status != 200 or not body:
+            print(f"节点没有返回状态: HTTP {status}")
+            return
+
+        data = body.get("data") or {}
+        state = data.get("state") or {}
+        heartbeat = data.get("leader_hb") or {}
+        cache = data.get("cache") or {}
+        witnesses = state.get("witnesses") or []
+
+        print()
+        print(f"== 节点 [{node['index']}] {node['node_id']} ==")
+        print(f"pubkey          : {data.get('pubkey')}")
+        print(f"port            : {node['port']}")
+        print(f"initialized     : {state.get('initialized')}")
+        print(f"applied index   : {state.get('index')}")
+        print(f"leader          : {state.get('leader')}")
+        print(f"is leader       : {state.get('initialized') and state.get('leader') == data.get('pubkey')}")
+        print(f"is witness      : {data.get('pubkey') in witnesses}")
+        print(f"witnesses       : {len(witnesses)} ({','.join(witnesses) if witnesses else '-'})")
+        print(f"leader_hb       : index={heartbeat.get('index')} ts={heartbeat.get('timestamp')}"
+              f" signer={heartbeat.get('signer')}")
+        print(f"cache           : size={cache.get('size')} smallest={cache.get('smallest_index')}"
+              f" largest={cache.get('largest_index')} pending_sigs={cache.get('pending_signatures')}")
+
+        peers = data.get("peers") or []
+        print()
+        print(f"== peers ({len(peers)}) ==")
+        if peers:
+            rows = []
+            for peer in peers:
+                rows.append([
+                    short(peer.get("node_id", "")),
+                    peer.get("largest_applied_index"),
+                    short((peer.get("leader_hb_they_advertised") or {}).get("signer") or "", 6),
+                    peer.get("tx_we_advertised"),
+                    peer.get("tx_they_advertised"),
+                    peer.get("tx_sigs_we_advertised"),
+                    peer.get("tx_sigs_they_advertised"),
+                    peer.get("tx_they_want"),
+                ])
+            render_table(["NODE", "APPLIED", "HB_SIGNER", "TX_W", "TX_T", "SIG_W", "SIG_T", "TX_WANT"], rows)
+            print()
+            print("peer 明细（原始 JSON）:")
+            print(json.dumps(peers, indent=2, ensure_ascii=False))
+        else:
+            print("(没有 peer)")
+
+        segments = data.get("segments") or {}
+        segment_list = segments.get("segments") or []
+        print()
+        print(f"== segments ({len(segment_list)}) ==")
+        print(f"segment_gap={segments.get('segment_gap')} preserve_count={segments.get('preserve_count')}"
+              f" preserve_seconds={segments.get('preserve_seconds')}")
+        if segment_list:
+            rows = []
+            for segment in segment_list:
+                journal = segment.get("journal") or {}
+                rows.append([
+                    segment.get("index"),
+                    segment.get("pin_cnt"),
+                    segment.get("reserve_until"),
+                    len(segment.get("snapshot_files") or []),
+                    journal.get("first_index"),
+                    journal.get("last_index"),
+                    journal.get("pin_cnt"),
+                ])
+            render_table(["INDEX", "PIN", "RESERVE_UNTIL", "SNAP_FILES", "J_FIRST", "J_LAST", "J_PIN"], rows)
+            print()
+            print("segment 明细（原始 JSON）:")
+            print(json.dumps(segment_list, indent=2, ensure_ascii=False))
+        else:
+            print("(没有 segment)")
+
+        try:
+            p2p_code, p2p_body = self.p2p_status(node)
+            if p2p_code == 200 and p2p_body:
+                p2p_data = p2p_body.get("data") or {}
+                print()
+                print("== p2p ==")
+                print(json.dumps(p2p_data, indent=2, ensure_ascii=False))
+        except (OSError, http.client.HTTPException):
+            pass
+
+    def get_tx(self):
+        """query the transaction at a given index and print the tx string form the node hands back."""
+        node = self.pick_node()
+        if not node:
+            print("已取消")
+            return
+
+        index = ask_positive_int("要查询的交易 index（从 1 开始）: ")
+        if index is None:
+            return
+
+        try:
+            status, response = http_json(self.sock_path(node), "POST", "/raft/get_tx",
+                                         {"index": index}, timeout=10.0)
+        except (OSError, http.client.HTTPException) as err:
+            print(f"请求失败: {err}")
+            return
+
+        if status != 200 or not response or response.get("status") != "ok":
+            response = response or {}
+            print(f"查询失败: {response.get('message') or f'HTTP {status}'}")
+            if "code" in response:
+                print(f"  code={response['code']}")
+            print("提示: 节点可能还没同步到这条记录，或它已被快照回收；换一个节点或换 index 再试")
+            return
+
+        data = response.get("data") or {}
+        print(f"[{node['index']}] index={data.get('index')} {data.get('tx')}")
+
+    def fetch_tx(self, node, index, timeout=HTTP_TIMEOUT_SECONDS):
+        """ask one node for the transaction at index, reporting the three outcomes separately.
+
+        ("ok", tx)          the node holds this record
+        ("missing", reason) the node answered that it has none: not synced yet, or reclaimed by a snapshot
+        ("failed", reason)  the request never landed, or the error the node gave cannot count as "none"
+        """
+        try:
+            status, response = http_json(self.sock_path(node), "POST", "/raft/get_tx",
+                                         {"index": index}, timeout=timeout)
+        except (OSError, http.client.HTTPException) as err:
+            return "failed", f"{type(err).__name__}: {err}"
+
+        response = response or {}
+        if status == 200 and response.get("status") == "ok":
+            tx = (response.get("data") or {}).get("tx")
+            if isinstance(tx, str):
+                return "ok", tx
+            return "failed", "应答里没有 tx 字段"
+        if status == 200 and response.get("code") == ERR_NOT_FOUND:
+            return "missing", response.get("message") or "not found"
+        return "failed", str(response.get("message") or f"HTTP {status}")
+
+    def verify_tx_range(self):
+        """compare, over every index in [start, end], whether the transactions all nodes hold are byte-identical.
+
+        nodes may legitimately sit at different applied indexes, so one node not having this index (not synced
+        yet, or reclaimed by a snapshot) is skipped and does not count as an inconsistency. A failed request is
+        a different matter: the node did not answer that one, so it is listed apart and must not be merged into the skips.
+        """
+        start = ask_positive_int("起始 index（从 1 开始）: ")
+        if start is None:
+            return
+        end = ask_positive_int("结束 index: ")
+        if end is None:
+            return
+        if end < start:
+            print(f"结束 index {end} 小于起始 {start}，放弃")
+            return
+
+        nodes = self.nodes()
+        total = end - start + 1
+        # what runs in parallel is indexes, not nodes: a node's http server is single threaded, so concurrent
+        # requests to the same node only queue; what genuinely overlaps is waiting on different nodes
+        if total > 200:
+            answer = input(f"将查询 {total} 个 index × {len(nodes)} 个节点 = "
+                           f"{total * len(nodes)} 次请求，继续吗 [y/N]: ").strip().lower()
+            if answer not in ("y", "yes"):
+                print("已取消")
+                return
+
+        def check_one(index):
+            observed, failed = [], []
+            for node in nodes:
+                kind, payload = self.fetch_tx(node, index)
+                if kind == "ok":
+                    observed.append((node, payload))
+                elif kind == "failed":
+                    failed.append((node, payload))
+                # "missing" means this node has no such record: skip it and keep it out of the comparison
+            return index, observed, failed
+
+        results = []
+        step = max(1, total // 20)  # about 20 progress lines, so a long range does not flood the screen
+        started = time.time()
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, total)) as pool:
+            futures = [pool.submit(check_one, index) for index in range(start, end + 1)]
+            for done, future in enumerate(concurrent.futures.as_completed(futures), 1):
+                results.append(future.result())
+                if done % step == 0 or done == total:
+                    print(f"  已查 {done}/{total} 个 index")
+        elapsed = time.time() - started
+        results.sort(key=lambda item: item[0])
+
+        match_cnt = 0
+        thin_cnt = 0    # index held by exactly one node: the value agrees, but others may have reclaimed it or not synced it
+        absent_cnt = 0  # no node holds it
+        mismatches = []
+        failures = []
+        for index, observed, failed in results:
+            for node, reason in failed:
+                failures.append((index, node, reason))
+            if not observed:
+                if not failed:
+                    absent_cnt += 1
+                continue
+            values = {tx for _, tx in observed}
+            if len(values) > 1:
+                mismatches.append((index, observed))
+            else:
+                match_cnt += 1
+                if len(observed) == 1:
+                    thin_cnt += 1
+
+        print()
+        if mismatches:
+            print(f"== 不一致的 index: {len(mismatches)} 个 ==")
+            for index, observed in mismatches[:MAX_REPORT_ITEMS]:
+                print(f"index {index}:")
+                for node, tx in observed:
+                    print(f"  [{node['index']}] {shorten(tx)}")
+            if len(mismatches) > MAX_REPORT_ITEMS:
+                print(f"  ...还有 {len(mismatches) - MAX_REPORT_ITEMS} 个未打印")
+            print()
+
+        if failures:
+            print(f"== 没答上来的请求: {len(failures)} 次 ==")
+            for index, node, reason in failures[:MAX_REPORT_ITEMS]:
+                print(f"  index {index} [{node['index']}]: {shorten(reason)}")
+            if len(failures) > MAX_REPORT_ITEMS:
+                print(f"  ...还有 {len(failures) - MAX_REPORT_ITEMS} 条未打印")
+            print()
+
+        print(f"index {start}..{end}: 共 {total} 条，{len(nodes)} 个节点参与，用时 {elapsed:.1f}s")
+        print(f"  一致            : {match_cnt}" +
+              (f"（其中 {thin_cnt} 条只有一个节点持有）" if thin_cnt else ""))
+        print(f"  没有任何节点持有 : {absent_cnt}")
+        print(f"  不一致          : {len(mismatches)}")
+        print(f"  请求失败        : {len(failures)}")
+        if mismatches:
+            print("结论: 发现不一致")
+        elif failures:
+            print("结论: 没有发现不一致，但有请求失败，结果不完整")
+        else:
+            print("结论: 范围内所有节点持有的交易完全一致")
+
+    def switch_leader(self):
+        leader, body = self.find_leader()
+        if not leader:
+            print("找不到已初始化的 leader（集群可能还没初始化），无法换主")
+            return
+
+        state = (body.get("data") or {}).get("state") or {}
+        witnesses = sorted(state.get("witnesses") or [])
+        current = state.get("leader")
+        if current not in witnesses:
+            print(f"当前 leader {current} 不在见证者列表里，拒绝换主")
+            return
+
+        next_leader = witnesses[(witnesses.index(current) + 1) % len(witnesses)]
+
+        print(f"当前 leader : {current}")
+        print(f"环上候选    : {next_leader}")
+        answer = input("回车接受候选，或输入要换到的 pubkey（66 hex）: ").strip()
+        target = answer or next_leader
+
+        if len(target) != 66:
+            print("pubkey 长度不是 66 个 hex 字符")
+            return
+
+        print(f"向节点 [{leader['index']}] 提交换主请求 -> {target}")
+        try:
+            status, response = http_json(self.sock_path(leader), "POST", "/raft/switch_leader",
+                                         {"pubkey": target}, timeout=10.0)
+        except (OSError, http.client.HTTPException) as err:
+            print(f"请求失败: {err}")
+            return
+
+        print(f"HTTP {status}: {json.dumps(response, ensure_ascii=False)}")
+        if response and response.get("status") == "ok":
+            print("换主交易已提交（等待见证者签名后落定）")
+
+    def submit_op(self):
+        leader, body = self.find_leader()
+        if not leader:
+            print("找不到已初始化的 leader（集群可能还没初始化），无法提交")
+            return
+
+        state = (body.get("data") or {}).get("state") or {}
+        applied = state.get("index") or 0
+
+        encoded = input("输入要提交的 user op 字符串: ")
+        if not encoded:
+            print("内容为空，放弃提交")
+            return
+
+        nonce = self.meta.get("next_nonce", 1)
+        expire_index = applied + 1000
+
+        payload = {
+            "nonce": nonce,
+            "expire_index": expire_index,
+            "encoded": encoded,
+        }
+        print(f"提交到节点 [{leader['index']}]: nonce={nonce} expire_index={expire_index}")
+
+        try:
+            status, response = http_json(self.sock_path(leader), "POST", "/raft/submit",
+                                         payload, timeout=10.0)
+        except (OSError, http.client.HTTPException) as err:
+            print(f"请求失败: {err}")
+            return
+
+        print(f"HTTP {status}: {json.dumps(response, ensure_ascii=False)}")
+        if response and response.get("status") == "ok":
+            self.meta["next_nonce"] = nonce + 1
+            self.save()
+
+    def flood_ops(self):
+        """feed a batch of user ops: total count and concurrency come from the user, op content is a 20-byte random string."""
+        leader, body = self.find_leader()
+        if not leader:
+            print("找不到已初始化的 leader（集群可能还没初始化），无法提交")
+            return
+
+        total = ask_positive_int("总共灌入多少个 submit 请求: ")
+        if total is None:
+            return
+        workers = ask_positive_int("并发多少个请求: ")
+        if workers is None:
+            return
+        workers = min(workers, total)
+
+        state = (body.get("data") or {}).get("state") or {}
+        applied = state.get("index") or 0
+        nonce_base = self.meta.get("next_nonce", 1)
+        # the nonce is the dedup key inside state, so a repeated op is silently dropped by State::apply_user_op
+        # (UserOpNonceExists) -- every request therefore gets its own. expire_index leaves the whole batch enough of
+        # a window, otherwise the part not settled yet is cleared early by remove_expired_nonce and becomes reusable again
+        expire_index = applied + total + 1000
+        sock_path = self.sock_path(leader)
+
+        print(f"提交到节点 [{leader['index']}]: {total} 个请求 / {workers} 并发")
+        print(f"  nonce={nonce_base}..{nonce_base + total - 1}  expire_index={expire_index}")
+
+        def send_one(nonce):
+            payload = {
+                "nonce": nonce,
+                "expire_index": expire_index,
+                "encoded": random_op_content(),
+            }
+            try:
+                status, response = http_json(sock_path, "POST", "/raft/submit",
+                                             payload, timeout=FLOOD_REQUEST_TIMEOUT_SECONDS)
+            except (OSError, http.client.HTTPException) as err:
+                return f"{type(err).__name__}: {err}"
+            if status == 200 and response and response.get("status") == "ok":
+                return None
+            return str((response or {}).get("message") or f"HTTP {status}")
+
+        lock = threading.Lock()
+        progress = {"done": 0, "ok": 0}
+        failures = {}
+        step = max(1, total // 20)  # about 20 progress lines, so 1000 requests do not flood the screen
+        ok_cnt = 0
+        started = time.time()
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = [pool.submit(send_one, nonce_base + offset) for offset in range(total)]
+            for future in concurrent.futures.as_completed(futures):
+                reason = future.result()
+                with lock:
+                    progress["done"] += 1
+                    if reason is None:
+                        progress["ok"] += 1
+                    else:
+                        failures[reason] = failures.get(reason, 0) + 1
+                    done = progress["done"]
+                    ok_cnt = progress["ok"]
+                if done % step == 0 or done == total:
+                    elapsed = max(time.time() - started, 1e-9)
+                    print(f"  {done}/{total} 成功 {ok_cnt} 失败 {done - ok_cnt}"
+                          f"  {done / elapsed:.0f} req/s")
+
+        elapsed = time.time() - started
+        # the nonces of failed requests are skipped as well: a timed-out request may already be queued, and reusing it would let the op be dropped silently
+        self.meta["next_nonce"] = nonce_base + total
+        self.save()
+
+        print(f"完成: {ok_cnt}/{total} 成功, 用时 {elapsed:.1f}s")
+        if failures:
+            print("失败原因:")
+            for reason, count in sorted(failures.items(), key=lambda item: -item[1]):
+                print(f"  {count} 次: {reason}")
+            if any("leader" in reason.lower() for reason in failures):
+                print("提示: 中途可能发生了换主，用菜单 7 确认 leader 后重跑")
+
+    # ---- network topology ---------------------------------------------------
+
+    def p2p_status(self, node, timeout=2.0):
+        """fetch a node's p2p connection table; None when the node is down or cannot answer."""
+        try:
+            status, body = http_json(self.sock_path(node), "GET", "/p2p/status", timeout=timeout)
+        except (OSError, http.client.HTTPException):
+            return None
+        if status != 200 or not body:
+            return None
+        return body.get("data") or {}
+
+    def show_topology(self):
+        """show the p2p connection graph: who is connected to whom, which side dialled out, and what state each link is in.
+
+        the data comes from each node's GET /p2p/status, whose connections[] carries the peer node_id, the
+        direction is_inbound from the local side's point of view, and the connection state. One TCP link leaves a
+        record on each end (out on one, in on the other), so both ends have to be joined: a lone side means the other never registered it.
+        """
+        nodes = self.nodes()
+        if not nodes:
+            print("集群里没有节点")
+            return
+
+        index_of = {node["node_id"]: node["index"] for node in nodes}
+        indexes = [node["index"] for node in nodes]
+
+        links = {}     # (local index, peer index) -> the connection the local side recorded
+        blind = set()  # nodes that could not answer; every cell touching them is untrustworthy
+        stray = []     # peer missing from the metadata, or a node linked to itself
+        for node in nodes:
+            index = node["index"]
+            data = self.p2p_status(node)
+            if data is None:
+                alive = process_alive(self.read_pid(node))
+                blind.add(index)
+                stray.append(f"[{index}] {self.read_pid(node) or '-'}: "
+                             + ("socket 答不上来" if alive else "进程没在跑"))
+                continue
+            for conn in data.get("connections") or []:
+                peer_id = conn.get("node_id") or ""
+                peer = index_of.get(peer_id)
+                if peer is None:
+                    stray.append(f"[{index}] 对端 {short(peer_id)} 不在本集群元数据里"
+                                 f"（{conn.get('status')}）")
+                elif peer == index:
+                    stray.append(f"[{index}] 存了一条连到自己的连接（{conn.get('status')}）")
+                else:
+                    links[(index, peer)] = conn
+
+        def up(conn):
+            return conn is not None and conn.get("status") == "RUNNING"
+
+        def silence(conn):
+            """how long ago this side last heard from the peer; reaching the inactive threshold drops the connection."""
+            stamp = conn.get("last_recv_time")
+            if not stamp:
+                return "从未收到"
+            return f"静默 {max(0, int(time.time() - stamp))}s"
+
+        def cell(a, b):
+            """the (a, b) cell of the matrix; a pair of nodes fills both positions with their symbols."""
+            if a in blind or b in blind:
+                return "?"
+            if a == b:
+                return "-"
+            mine, theirs = links.get((a, b)), links.get((b, a))
+            if mine and theirs:
+                return "O" if up(mine) and up(theirs) else "o"
+            if mine:
+                return "<" if mine.get("is_inbound") else ">"
+            if theirs:
+                return "x"
+            return "."
+
+        headers = ["NODE"] + [str(index) for index in indexes] + ["OUT", "IN", "ALL"]
+        rows = []
+        for i in indexes:
+            row = [f"[{i}]"]
+            row += [cell(i, j) for j in indexes]
+            out_cnt = sum(1 for (a, _), conn in links.items()
+                          if a == i and not conn.get("is_inbound"))
+            in_cnt = sum(1 for (a, _), conn in links.items()
+                         if a == i and conn.get("is_inbound"))
+            row += [str(out_cnt), str(in_cnt), str(out_cnt + in_cnt)]
+            rows.append(row)
+
+        print("拓扑（格子从行节点的视角读）:")
+        print("  O 两端都登记且 RUNNING   o 两端都登记但有非 RUNNING 状态")
+        print("  > 只有本端登记、本端拨出   < 只有本端登记、对端拨入   x 只有对端登记了这条")
+        print("  . 两端都没连接   ? 该节点没应答，这一格不可信   - 自己")
+        render_table(headers, rows)
+
+        pairs = [(a, b) for a in indexes for b in indexes if a < b]
+        both_cnt = half_cnt = none_cnt = unknown_cnt = 0
+        degraded = []
+        print()
+        print("连接明细:")
+        for a, b in pairs:
+            left, right = links.get((a, b)), links.get((b, a))
+            if left is None and right is None:
+                if a in blind or b in blind:
+                    unknown_cnt += 1
+                else:
+                    none_cnt += 1
+                    print(f"  [{a}] . [{b}]  两端都没有这条连接")
+                continue
+
+            both = left is not None and right is not None
+            if both:
+                both_cnt += 1
+            else:
+                half_cnt += 1
+            if not all(up(conn) for conn in (left, right) if conn is not None):
+                degraded.append((a, b))
+
+            parts = []
+            for side, conn in ((a, left), (b, right)):
+                if conn is None:
+                    parts.append(f"[{side}] 没应答" if side in blind
+                                 else f"[{side}] 没有记录")
+                else:
+                    way = "in " if conn.get("is_inbound") else "out"
+                    parts.append(f"[{side}] {way} {conn.get('status')}"
+                                 f" ({silence(conn)}, {conn.get('remote_ip')})")
+            flag = "" if both and (a, b) not in degraded else "   <-- 看一下"
+            print(f"  [{a}] {'—' if both else '…'} [{b}]  " + " | ".join(parts) + flag)
+
+        if stray:
+            print()
+            print("其它:")
+            for item in stray:
+                print(f"  {item}")
+
+        print()
+        print(f"统计: {len(indexes)} 个节点，{both_cnt} 对两端都登记，{half_cnt} 对单边，"
+              f"{none_cnt} 对没连接" + (f"，{unknown_cnt} 对无法判断" if unknown_cnt else "")
+              + f"；{len(degraded)} 对有非 RUNNING 状态")
+
+        if blind:
+            print(f"有 {len(blind)} 个节点没应答，上面的矩阵和连通性不完整")
+        else:
+            adjacency = {index: set() for index in indexes}
+            for a, b in pairs:
+                if links.get((a, b)) or links.get((b, a)):
+                    adjacency[a].add(b)
+                    adjacency[b].add(a)
+            reached, queue = {indexes[0]}, [indexes[0]]
+            while queue:
+                for peer in adjacency[queue.pop()]:
+                    if peer not in reached:
+                        reached.add(peer)
+                        queue.append(peer)
+            if reached == set(indexes):
+                print("连通: 所有节点都在同一张图上")
+            else:
+                print(f"警告: 图不连通，从 [{indexes[0]}] 出发到不了"
+                      f" {sorted(set(indexes) - reached)}")
+
+    def stop_one(self):
+        node = self.pick_node()
+        if not node:
+            print("已取消")
+            return
+        self.stop_node(node)
+
+
+# ---------------------------------------------------------------------------
+# entry point
+# ---------------------------------------------------------------------------
+
+MENU = """
+---- simple cluster ----
+1. 展示所有节点状态
+2. 展示单个节点状态（详细）
+3. 查询指定 index 的交易
+4. 创建 genesis
+5. 启动集群
+6. 启动指定节点
+7. 换主
+8. 提交一个 user op
+9. 灌入一批 user op（并发）
+10. 停所有节点
+11. 停指定节点
+12. 校验 index 范围内的交易是否一致
+13. 展示 p2p 网络拓扑
+0. 退出
+"""
+
+
+def stop_cluster(cluster):
+    """stop every node and wait for them to really exit."""
+    alive = [node for node in cluster.nodes() if process_alive(cluster.read_pid(node))]
+    if not alive:
+        print("没有节点在运行")
+        return
+
+    cluster.stop_all()
+
+    deadline = time.time() + 5.0
+    while time.time() < deadline:
+        if not any(process_alive(cluster.read_pid(node)) for node in alive):
+            break
+        time.sleep(0.2)
+
+    left = [node for node in alive if process_alive(cluster.read_pid(node))]
+    if left:
+        print("没有在 5 秒内退出: " + ", ".join(str(node["index"]) for node in left))
+    else:
+        print("所有节点已停止")
+
+
+def wait_for_exit(cluster, reason):
+    """leaving the script does not touch the nodes: stopping the cluster is only ever menu item 10.
+
+    nodes were started with start_new_session, so they keep running in the background after the script exits;
+    the next run of this script reuses the directories and keys, start() skips any pid still alive, and the whole environment picks up unchanged.
+    """
+    alive = [node for node in cluster.nodes() if process_alive(cluster.read_pid(node))]
+    if not alive:
+        return
+    print()
+    print(f"{len(alive)} 个节点仍在后台运行，{reason}不会停掉它们:")
+    for node in alive:
+        pid = cluster.read_pid(node)
+        print(f"  [{node['index']}] pid {pid}  ({cluster.node_dir(node)})")
+    print("下次运行本脚本会直接复用这些节点；要停止请用菜单 10")
+
+
+def main():
+    parser = argparse.ArgumentParser(description="启动并交互式管理一个 simple_node 集群")
+    parser.add_argument("count", type=int, help="要启动的节点数")
+    parser.add_argument("--binary", help="simple_node 的路径（默认自动在 build/ 下查找）")
+    parser.add_argument("--port-base", type=int, default=DEFAULT_PORT_BASE,
+                        help=f"p2p 监听端口的起始值（默认 {DEFAULT_PORT_BASE}）")
+    parser.add_argument("--reset", action="store_true", help="删除已有的集群目录并重建")
+    args = parser.parse_args()
+
+    if args.count <= 0:
+        fail("节点数必须大于 0")
+
+    binary = find_binary(args.binary)
+    root = os.path.abspath(os.path.join(os.getcwd(), ROOT_NAME))
+
+    genesis_tool = find_genesis_tool(binary)
+    cluster = Cluster(root, binary, args.port_base, args.count, genesis_tool)
+    cluster.provision(args.reset)
+
+    # every path from here is relative to the root, which is what keeps the socket paths short
+    os.chdir(root)
+
+    print(f"simple_node: {binary}")
+
+    while True:
+        print(MENU)
+        try:
+            choice = input("请选择: ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            wait_for_exit(cluster, "退出")
+            return
+        except Exception:
+            wait_for_exit(cluster, "退出")
+            return
+
+        if choice == "0":
+            wait_for_exit(cluster, "退出")
+            return
+        # menu actions still take input (choosing a node, confirming a rebuild). Ctrl-C or an exhausted input stream
+        # only returns to the menu and does not stop nodes: stopping the cluster is only ever menu item 10
+        try:
+            if choice == "1":
+                cluster.show_all()
+            elif choice == "2":
+                cluster.show_one()
+            elif choice == "3":
+                cluster.get_tx()
+            elif choice == "4":
+                cluster.create_genesis()
+            elif choice == "5":
+                cluster.start()
+            elif choice == "6":
+                cluster.start_one()
+            elif choice == "7":
+                cluster.switch_leader()
+            elif choice == "8":
+                cluster.submit_op()
+            elif choice == "9":
+                cluster.flood_ops()
+            elif choice == "10":
+                stop_cluster(cluster)
+            elif choice == "11":
+                cluster.stop_one()
+            elif choice == "12":
+                cluster.verify_tx_range()
+            elif choice == "13":
+                cluster.show_topology()
+            else:
+                print("没有这个选项")
+        except (EOFError, KeyboardInterrupt):
+            print()
+            print("已打断当前操作；节点进程不受影响（要停请用菜单 10）")
+
+
+if __name__ == "__main__":
+    main()

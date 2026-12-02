@@ -1,0 +1,31 @@
+# build artifacts
+build/
+build_*/
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+compile_commands.json
+*.a
+*.o
+
+# local editor and tooling configuration
+.vscode/
+.clangd
+
+# cluster runtime data: node private keys, logs and ledger files never belong in the repository
+simple_cluster_env/
+.tmp_perf/
+key.bin
+node.log
+node.pid
+peer_db.json
+*.sock
+
+# analysis and temporary files
+*.svg
+*.bak
+*.orig
+*.pyc
+__pycache__/
+perf.data*
+*.folded

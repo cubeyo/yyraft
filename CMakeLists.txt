@@ -1,0 +1,54 @@
+cmake_minimum_required(VERSION 3.10)
+project(yyraft LANGUAGES C CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+# vendored secp256k1: a subset of upstream v0.8.0 (see src/thirdparty/secp256k1), kept
+# exactly as upstream lays it out so secp256k1.c's "../include/..." includes resolve.
+# the recovery module is what secp256k1_ecdsa_recover comes from, and upstream leaves it
+# OFF by default, so it has to be switched on here rather than at configure time.
+add_library(secp256k1 STATIC
+    src/thirdparty/secp256k1/src/secp256k1.c
+    src/thirdparty/secp256k1/src/precomputed_ecmult.c
+    src/thirdparty/secp256k1/src/precomputed_ecmult_gen.c)
+target_include_directories(secp256k1 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src/thirdparty/secp256k1/include)
+target_compile_definitions(secp256k1 PRIVATE ENABLE_MODULE_RECOVERY=1)
+
+option(YYRAFT_ENABLE_WARNINGS "Build yyraft's own targets with -Wall -Wextra" ON)
+if(YYRAFT_ENABLE_WARNINGS)
+    add_compile_options(-Wall -Wextra)
+endif()
+
+# -isystem is spelled out here rather than asked for via 
+# target_include_directories(... SYSTEM ...) because that
+# keyword needs CMake 3.25
+add_compile_options(-isystem ${CMAKE_CURRENT_SOURCE_DIR}/src/thirdparty/yyasio)
+
+file(GLOB SRCS "src/*.cpp")
+add_library(yyraft STATIC ${SRCS})
+target_include_directories(yyraft PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/src/thirdparty)
+target_link_libraries(yyraft PUBLIC secp256k1)
+
+# libcrypto is no longer a library dependency: encryption.h implements sha256 itself and
+# does its curve maths through secp256k1. the unit tests still link it, on purpose, to use
+# openssl as an independent oracle for those same routines (see test/CMakeLists.txt).
+find_library(LIBDL_STATIC NAMES libdl.a)
+find_library(LIBPTHREAD_STATIC NAMES libpthread.a)
+if(LIBDL_STATIC)
+    target_link_libraries(yyraft PUBLIC ${LIBDL_STATIC})
+endif()
+if(LIBPTHREAD_STATIC)
+    target_link_libraries(yyraft PUBLIC ${LIBPTHREAD_STATIC})
+endif()
+
+# Unit tests (optional, enable with -DBUILD_TESTING=ON)
+option(BUILD_TESTING "Build unit tests" OFF)
+if(BUILD_TESTING)
+    enable_testing()
+    add_subdirectory(test)
+endif()
+
+add_subdirectory(demo)
+add_subdirectory(tools)
