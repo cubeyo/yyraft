@@ -40,31 +40,20 @@ std::string seckey_from_hex(const std::string& hex) {
     return out;
 }
 
-// the order of secp256k1, used only to build the malleated counterpart of a signature.
+// the order of secp256k1, whose half is what decides whether a signature's s is low.
 // test_secp256k1_order_matches_curve pins the constant, so a typo cannot quietly make a
-// malleability assertion pass for the wrong reason.
+// low-s assertion pass for the wrong reason.
 constexpr char kSecp256k1OrderHex[] =
     "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141";
 
 std::string s_of(const signature_t& sig) { return to_hex(sig.data() + 32, 32); }
 
-// flip s to n - s, the ECDSA malleation. also flips the parity bit of the recovery id,
-// because the negated point has the opposite y.
-signature_t malleate(const signature_t& sig) {
-    BIGNUM* n = nullptr;
-    BN_hex2bn(&n, kSecp256k1OrderHex);
-    BIGNUM* s = BN_bin2bn(sig.data() + 32, 32, nullptr);
-    BIGNUM* flipped = BN_new();
-    BN_sub(flipped, n, s);
-
-    signature_t out = sig;
-    BN_bn2binpad(flipped, out.data() + 32, 32);
-    out[64] = static_cast<uint8_t>(sig[64] ^ 1);
-
-    BN_free(s);
-    BN_free(flipped);
-    BN_free(n);
-    return out;
+// the signer a signature recovers to, or an empty string when recovery fails. this is the
+// only identity check the library offers, so every "did this authenticate as X" assertion
+// below is phrased through it.
+std::string recovered_signer(const sha256_t& digest, const signature_t& sig) {
+    pubkey_t out{};
+    return recover_pubkey(digest, sig, &out) ? to_hex(out) : std::string();
 }
 
 // encode r||s as a DER ECDSA_SIG and let openssl verify it against a public key we hand
@@ -271,20 +260,19 @@ BOOST_AUTO_TEST_CASE(test_seckey_is_valid) {
 }
 
 // a secret key that the loader rejects must never reach the sign path, and a signature
-// over an unusable key is all zero, which nothing verifies
+// over an unusable key is all zero, from which no signer can be recovered
 BOOST_AUTO_TEST_CASE(test_sign_with_unusable_key_is_inert) {
     seckey_t zero = {};
     const sha256_t digest = sha256("must not sign");
-    auto signature = ecdsa_sign(zero, digest);
+    auto signature = sign_digest(zero, digest);
     BOOST_CHECK_EQUAL(to_hex(signature.data(), signature.size()),
                       std::string(130, '0'));
 
     pubkey_t dummy{};
-    BOOST_CHECK(!ecdsa_verify(dummy, digest, signature));
-    BOOST_CHECK(!ecdsa_recover(digest, signature, &dummy));
+    BOOST_CHECK(!recover_pubkey(digest, signature, &dummy));
 }
 
-BOOST_AUTO_TEST_CASE(test_sign_verify_roundtrip) {
+BOOST_AUTO_TEST_CASE(test_sign_recover_roundtrip) {
     seckey_t seckey;
     std::string bytes = seckey_from_hex(
         "0000000000000000000000000000000000000000000000000000000000000002");
@@ -295,33 +283,31 @@ BOOST_AUTO_TEST_CASE(test_sign_verify_roundtrip) {
 
     std::string data = "hello world";
     const sha256_t digest = sha256(data);
-    auto signature = ecdsa_sign(seckey, digest);
+    auto signature = sign_digest(seckey, digest);
     BOOST_CHECK_EQUAL(signature.size(), 65u);
     BOOST_CHECK_NE(to_hex(signature.data(), 32), std::string(64, '0')); // r is not zero
     BOOST_CHECK_NE(s_of(signature), std::string(64, '0'));
     BOOST_CHECK_LE(signature[64], 3);
 
-    BOOST_CHECK(ecdsa_verify(pubkey, digest, signature));
-    BOOST_CHECK(!ecdsa_verify(pubkey, sha256("wrong data"), signature));
+    BOOST_CHECK_EQUAL(recovered_signer(digest, signature), to_hex(pubkey));
+
+    // another digest must not hand back this signer
+    BOOST_CHECK_NE(recovered_signer(sha256("wrong data"), signature), to_hex(pubkey));
 
     // tamper with each of the three fields
     auto bad_r = signature;
     bad_r[0] ^= 0xFF;
-    BOOST_CHECK(!ecdsa_verify(pubkey, digest, bad_r));
+    BOOST_CHECK_NE(recovered_signer(digest, bad_r), to_hex(pubkey));
 
     auto bad_s = signature;
     bad_s[63] ^= 0xFF;
-    BOOST_CHECK(!ecdsa_verify(pubkey, digest, bad_s));
+    BOOST_CHECK_NE(recovered_signer(digest, bad_s), to_hex(pubkey));
 
-    // the recovery id takes part in recovery but not in the verification equation, so a
-    // wrong one still verifies while pointing at somebody else
+    // the recovery id chooses which candidate point recovery lands on, so a wrong one
+    // points at somebody else
     auto bad_recid = signature;
     bad_recid[64] = uint8_t((signature[64] + 1) % 4);
-    BOOST_CHECK(ecdsa_verify(pubkey, digest, bad_recid));
-    pubkey_t shifted{};
-    if (ecdsa_recover(digest, bad_recid, &shifted)) {
-        BOOST_CHECK(to_hex(shifted) != to_hex(pubkey));
-    }
+    BOOST_CHECK_NE(recovered_signer(digest, bad_recid), to_hex(pubkey));
 }
 
 // RFC 6979 makes the nonce deterministic, so one key plus one message has one signature
@@ -329,8 +315,8 @@ BOOST_AUTO_TEST_CASE(test_sign_is_deterministic) {
     seckey_t seckey = {};
     seckey[31] = 7;
     const sha256_t digest = sha256("the same payload");
-    auto first = ecdsa_sign(seckey, digest);
-    auto second = ecdsa_sign(seckey, digest);
+    auto first = sign_digest(seckey, digest);
+    auto second = sign_digest(seckey, digest);
     BOOST_CHECK_EQUAL(to_hex(first.data(), first.size()),
                       to_hex(second.data(), second.size()));
 }
@@ -343,44 +329,17 @@ BOOST_AUTO_TEST_CASE(test_recover_returns_the_signer) {
 
     std::string data = "recover me";
     const sha256_t digest = sha256(data);
-    auto signature = ecdsa_sign(seckey, digest);
+    auto signature = sign_digest(seckey, digest);
 
     pubkey_t recovered{};
-    BOOST_REQUIRE(ecdsa_recover(digest, signature, &recovered));
+    BOOST_REQUIRE(recover_pubkey(digest, signature, &recovered));
     BOOST_CHECK_EQUAL(to_hex(recovered), to_hex(expected));
 
     // a different message recovers a different (garbage or valid, but not ours) key
     pubkey_t other{};
-    if (ecdsa_recover(sha256("other message"), signature, &other)) {
+    if (recover_pubkey(sha256("other message"), signature, &other)) {
         BOOST_CHECK(to_hex(other) != to_hex(expected));
     }
-}
-
-// the reason low-s is enforced: the malleated signature recovers another public key, so
-// accepting it would let one message carry two different signer identities
-BOOST_AUTO_TEST_CASE(test_verify_rejects_malleated_signature) {
-    seckey_t seckey = {};
-    seckey[31] = 11;
-    pubkey_t pubkey{};
-    BOOST_REQUIRE(pubkey_from_seckey(seckey, &pubkey));
-
-    std::string data = "malleability";
-    const sha256_t digest = sha256(data);
-    auto signature = ecdsa_sign(seckey, digest);
-    BOOST_CHECK(ecdsa_verify(pubkey, digest, signature));
-
-    auto flipped = malleate(signature);
-    BOOST_CHECK_NE(to_hex(flipped.data(), flipped.size()),
-                   to_hex(signature.data(), signature.size()));
-    BOOST_CHECK(!ecdsa_verify(pubkey, digest, flipped));
-
-    pubkey_t recovered{};
-    BOOST_REQUIRE(ecdsa_recover(digest, flipped, &recovered));
-    // the malleation flips s and the parity bit of recid together, which reconstructs
-    // R = -(s/r)G + (e/r)Q, the same x coordinate. so the identity survives, and what
-    // enforcing low-s actually buys is that a message has exactly one acceptable
-    // signature byte string - the property any dedup or tx-id scheme depends on.
-    BOOST_CHECK_EQUAL(to_hex(recovered), to_hex(pubkey));
 }
 
 // every signature we emit has to be the normalized one already, otherwise recovery is
@@ -395,7 +354,7 @@ BOOST_AUTO_TEST_CASE(test_signing_always_emits_low_s) {
     for (int i = 1; i <= 30; ++i) {
         seckey_t seckey = {};
         seckey[31] = uint8_t(i);
-        auto signature = ecdsa_sign(seckey, sha256("payload " + std::to_string(i)));
+        auto signature = sign_digest(seckey, sha256("payload " + std::to_string(i)));
         BIGNUM* s = BN_bin2bn(signature.data() + 32, 32, nullptr);
         BOOST_CHECK_MESSAGE(BN_cmp(s, half) <= 0, "high s emitted for key " << i);
         BN_free(s);
@@ -418,13 +377,13 @@ BOOST_AUTO_TEST_CASE(test_signature_verifies_under_openssl) {
 
     std::string data = "cross implementation";
     const sha256_t digest = sha256(data);
-    auto signature = ecdsa_sign(seckey, digest);
+    auto signature = sign_digest(seckey, digest);
     BOOST_CHECK(openssl_verifies(pubkey, digest.data(), signature));
 
     // the same digest signed for a different key must not verify under this one
     seckey_t other = {};
     other[31] = 2;
-    auto foreign = ecdsa_sign(other, digest);
+    auto foreign = sign_digest(other, digest);
     BOOST_CHECK(!openssl_verifies(pubkey, digest.data(), foreign));
 }
 
@@ -511,8 +470,8 @@ BOOST_AUTO_TEST_CASE(test_public_key_file_roundtrip) {
 
     std::string data = "signed for the file test";
     const sha256_t digest = sha256(data);
-    auto signature = ecdsa_sign(seckey, digest);
-    BOOST_CHECK(ecdsa_verify(*loaded, digest, signature));
+    auto signature = sign_digest(seckey, digest);
+    BOOST_CHECK_EQUAL(recovered_signer(digest, signature), to_hex(*loaded));
 
     // a point whose x coordinate is outside the field is not on the curve, and gets
     // dropped like a malformed file. tampering a byte of a real key is not enough: most
@@ -530,7 +489,7 @@ BOOST_AUTO_TEST_CASE(test_public_key_file_roundtrip) {
 }
 
 // a generated key has to be usable end to end: a scalar secp256k1 takes, a public key that
-// derives from it, and a signature that verifies and recovers to that key
+// derives from it, and a signature that recovers back to that key
 BOOST_AUTO_TEST_CASE(test_generate_private_key_yields_a_usable_pair) {
     const seckey_t seckey = generate_private_key();
     BOOST_CHECK(seckey_is_valid(seckey));
@@ -541,11 +500,10 @@ BOOST_AUTO_TEST_CASE(test_generate_private_key_yields_a_usable_pair) {
     BOOST_CHECK(pubkey_is_valid(pubkey));
 
     const sha256_t digest = sha256("a generated key signs");
-    const signature_t signature = ecdsa_sign(seckey, digest);
-    BOOST_CHECK(ecdsa_verify(pubkey, digest, signature));
+    const signature_t signature = sign_digest(seckey, digest);
 
     pubkey_t recovered{};
-    BOOST_REQUIRE(ecdsa_recover(digest, signature, &recovered));
+    BOOST_REQUIRE(recover_pubkey(digest, signature, &recovered));
     BOOST_CHECK_EQUAL(to_hex(recovered), to_hex(pubkey));
 }
 

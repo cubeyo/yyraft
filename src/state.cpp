@@ -4,6 +4,10 @@
 #include "log.h"
 #include "tool.h"
 
+#include <memory>
+#include <tuple>
+#include <vector>
+
 static auto sLogger = yyraft::log::get_logger("raft");
 
 namespace yyraft
@@ -11,10 +15,17 @@ namespace yyraft
 namespace raft
 {
 
-void State::apply(const message::Transaction& tx)
+yyasio::Task<bool> State::apply(const message::Transaction& tx, yyasio::Scheduler* scheduler)
 {
     assert (is_initialized());
     assert (tx.index == _index + 1);
+
+    // Collect the user operations to apply first, with no suspension in this loop. A co_await placed
+    // inside a loop body corrupts the awaiter/frame teardown under GCC 11 coroutines, so the whole
+    // transaction is applied in a single off-thread hop below. The payload is a shared_ptr held in a
+    // locally-owned vector: a std::string placed directly in run_in_thread's awaiter has its inline
+    // buffer pointer corrupted on teardown, and the vector keeps the payloads alive on the worker.
+    std::vector<std::tuple<std::uint64_t, std::uint64_t, std::shared_ptr<const std::string>>> pending;
     for (const auto& op : tx.operations)
     {
         if (std::holds_alternative<message::RaftOp>(op))
@@ -23,12 +34,44 @@ void State::apply(const message::Transaction& tx)
         }
         else if(std::holds_alternative<message::UserOp>(op))
         {
-            apply_user_op(std::get<message::UserOp>(op));
+            const auto& user_op = std::get<message::UserOp>(op);
+            // a nonce already in flight was counted once: a repeated op is dropped rather than
+            // applied a second time
+            if (_pending_nonces.find(user_op.nonce) != _pending_nonces.end())
+            {
+                LOG_WARNING(sLogger)
+                    ("Event", "UserOpNonceExists")
+                    ("Nonce", user_op.nonce);
+                continue;
+            }
+            pending.emplace_back(user_op.nonce, user_op.expire_index,
+                std::make_shared<const std::string>(user_op.encoded));
+        }
+    }
+
+    // the user machine may block on disk, so its apply runs on a worker thread rather than the
+    // scheduler's own; it lands the operations in order, so the file a node writes matches the raft
+    // commit order. the lambda only captures pointers (this and pending), which is the shape the
+    // framework's run_in_thread handles safely.
+    if (!pending.empty())
+    {
+        co_await yyasio::run_in_thread<bool>(
+            scheduler, [this, &pending]() {
+                for (const auto& entry : pending)
+                    _user_node->apply(*std::get<2>(entry));
+                return true;
+            });
+        // record the nonces only after the operations have landed
+        for (const auto& entry : pending)
+        {
+            _pending_nonces.insert(std::get<0>(entry));
+            _nonces[std::get<1>(entry)].insert(std::get<0>(entry));
         }
     }
 
     remove_expired_nonce(_index);
     _index = tx.index;
+    co_return true;
 }
 
 void State::apply_raft_op(const message::RaftOp& op)
@@ -113,21 +156,6 @@ void State::apply_raft_op(const message::RaftOp& op)
         ("Leader", tool::hexlify(_leader))
         ("Pubkey", tool::hexlify(elect->pubkey))
         ("ExpectLeader", tool::hexlify(get_next_leader()));
-}
-
-void State::apply_user_op(const message::UserOp& op)
-{
-    if (_pending_nonces.find(op.nonce) != _pending_nonces.end())
-    {
-        LOG_WARNING(sLogger)
-            ("Event", "UserOpNonceExists")
-            ("Nonce", op.nonce);
-        return;
-    }
-
-    _user_node->apply(op.encoded);
-    _pending_nonces.insert(op.nonce);
-    _nonces[op.expire_index].insert(op.nonce);
 }
 
 void State::dump_status(StateMachineStatus* status) const

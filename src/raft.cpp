@@ -51,7 +51,7 @@ static std::optional<encryption::pubkey_t> get_heartbeat_signer(const message::L
     const encryption::sha256_t digest = encryption::sha256(os.str());
 
     encryption::pubkey_t signer {};
-    if (!encryption::ecdsa_recover(digest, heartbeat.signature, &signer))
+    if (!encryption::recover_pubkey(digest, heartbeat.signature, &signer))
         return std::nullopt;
     return signer;
 }
@@ -598,7 +598,7 @@ bool Node::vote(const TxSignatureMap& signatures, message::SigSet* counted_signa
 encryption::signature_t Node::sign_tx(const message::TransactionIdType& tx_id) const
 {
     assert (_key != nullptr);
-    return encryption::ecdsa_sign(*_key, tx_id);
+    return encryption::sign_digest(*_key, tx_id);
 }
 
 void Node::catchup_applied_index(std::uint64_t applied_index)
@@ -2089,7 +2089,7 @@ yyasio::Task<size_t> Node::try_apply_transaction()
                 ("Event", "ApplyTransaction")
                 ("Tx", tool::tx_to_str(*tx));
             const encryption::pubkey_t leader_before = _state.leader();
-            _state.apply(*tx);
+            co_await _state.apply(*tx, _scheduler);
             if (_state.leader() != leader_before)
                 _leader_hb_arrival_ts = std::chrono::steady_clock::now();
         }
@@ -2189,7 +2189,7 @@ bool Node::sign_heartbeat(message::LeaderHeartbeat* msg)
     message::pack(os, msg_.random);
     const encryption::sha256_t digest = encryption::sha256(os.str());
 
-    msg_.signature = encryption::ecdsa_sign(*_key, digest);
+    msg_.signature = encryption::sign_digest(*_key, digest);
     *msg = msg_;
     return true;
 }

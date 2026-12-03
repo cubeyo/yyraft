@@ -55,7 +55,7 @@ struct TxItem
         assert (!signatures.contains(sig));
 
         encryption::pubkey_t pubkey {};
-        if (encryption::ecdsa_recover(tx_id, sig, &pubkey))
+        if (encryption::recover_pubkey(tx_id, sig, &pubkey))
         {
             signatures[sig] = std::make_tuple(feed_queue_idx, pubkey);
             signers.insert(pubkey);

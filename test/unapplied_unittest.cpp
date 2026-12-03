@@ -7,7 +7,7 @@
 //     the test thread with nothing but the containers the class holds. Its jobs are to key a body by
 //     (index, tx_id), so several bodies can compete for one index without collapsing into one, to
 //     hold signatures that arrive before the body they belong to, and to keep only signatures that
-//     actually recover a signer: add_signature() runs ecdsa_recover(), so a byte string that is not
+//     actually recover a signer: add_signature() runs recover_pubkey(), so a byte string that is not
 //     a signature never reaches an item.
 //
 //   * UnappliedTxManager is a directory of journal sets: one directory per run of transactions this
@@ -132,7 +132,7 @@ pubkey_t pubkey_of(std::size_t which)
 // TxItem::add_signature() recovers the signer from
 signature_t sign_with(std::size_t which, const Transaction& tx)
 {
-    return yyraft::encryption::ecdsa_sign(test_key(which), yyraft::tool::get_tx_id(tx));
+    return yyraft::encryption::sign_digest(test_key(which), yyraft::tool::get_tx_id(tx));
 }
 
 // r and s of zero are not a signature: parse_compact() refuses them, so add_signature() reports

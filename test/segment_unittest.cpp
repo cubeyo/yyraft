@@ -1490,7 +1490,7 @@ BOOST_AUTO_TEST_CASE(test_add_transaction_rolls_a_new_segment_at_the_gap)
         {
             const Transaction tx = make_tx(index);
             co_await mgr.add_transaction(tx, no_signatures());
-            state.apply(tx);
+            co_await state.apply(tx, s);
         }
 
         largest = mgr.largest_index();

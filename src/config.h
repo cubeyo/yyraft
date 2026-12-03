@@ -18,7 +18,7 @@ struct Config
 
         // index gap to cut segment (take snapshot)
         std::string segment_dir = "segment";
-        std::uint32_t segment_gap = 1000000;
+        std::uint32_t segment_gap = 100000;
         std::uint32_t segment_preserve_count = 10;
         std::uint32_t transaction_per_journal_file = 100000;
         std::uint32_t segment_recycle_preserve_count = 20;
@@ -85,7 +85,7 @@ struct Config
         std::string peer_db_file = "peer_db.json";
 
         std::uint16_t listen_port = 7006;
-        // raw 32 byte secp256k1 private key, generate with:
+        // raw 32 byte private key, generate with:
         // openssl rand -out key.bin 32
         std::string seckey_file = "key.bin";
 

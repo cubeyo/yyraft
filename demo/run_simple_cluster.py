@@ -35,6 +35,7 @@ import subprocess
 import sys
 import threading
 import time
+import unicodedata
 
 try:
     from cryptography.hazmat.primitives.asymmetric import ec
@@ -47,6 +48,10 @@ SOCK_NAME = "yyraft.sock"
 PID_NAME = "node.pid"
 LOG_NAME = "node.log"
 GENESIS_TOOL_NAME = "make_genesis"
+# every node appends its applied user ops to <node_dir>/user/data; in steady state the file is
+# byte-identical across nodes, which is what menu 14 checks
+USER_DIR_NAME = "user"
+USER_FILE_NAME = "data"
 
 DEFAULT_PORT_BASE = 7100
 BOOT_TIMEOUT_SECONDS = 15.0
@@ -354,6 +359,20 @@ class Cluster:
 
     def pid_path(self, node):
         return os.path.join(self.node_dir(node), PID_NAME)
+
+    def user_file_path(self, node):
+        return os.path.join(self.node_dir(node), USER_DIR_NAME, USER_FILE_NAME)
+
+    def read_user_file(self, node):
+        """return (path, exists, data) for a node's user file; data is b'' when it is absent or empty."""
+        path = self.user_file_path(node)
+        if not os.path.isfile(path):
+            return path, False, b""
+        try:
+            with open(path, "rb") as handle:
+                return path, True, handle.read()
+        except OSError as err:
+            return path, True, err
 
     def read_pid(self, node):
         return read_pid_file(self.pid_path(node))
@@ -1012,6 +1031,114 @@ class Cluster:
         else:
             print("结论: 范围内所有节点持有的交易完全一致")
 
+    def compare_user_files(self):
+        """compare every node's user/data byte-for-byte.
+
+        in steady state raft hands the same operations to every node in the same order, so the file
+        a node writes has to be identical everywhere. a node that has not been started, or that has
+        applied nothing yet, has an absent or empty file: that is not an inconsistency, it is reported
+        apart so a half-set-up cluster does not read as a mismatch.
+        """
+        nodes = self.nodes()
+        if not nodes:
+            print("集群里没有节点")
+            return
+
+        entries = []  # (node, exists, data_or_err)
+        for node in nodes:
+            path, exists, data = self.read_user_file(node)
+            entries.append((node, exists, data))
+
+        def first_line_diff(reference, other):
+            """the first line index where the two contents differ, plus both line texts, or None."""
+            ref_lines = reference.splitlines()
+            cur_lines = other.splitlines()
+            for i in range(min(len(ref_lines), len(cur_lines))):
+                if ref_lines[i] != cur_lines[i]:
+                    return i, ref_lines[i], cur_lines[i]
+            if len(ref_lines) != len(cur_lines):
+                return min(len(ref_lines), len(cur_lines)), ref_lines, cur_lines
+            return None
+
+        # group only the readable, non-empty files by their digest; the reference is the most common one
+        digests = {}
+        for node, exists, data in entries:
+            if exists and isinstance(data, bytes) and data:
+                digests.setdefault(hashlib.sha256(data).hexdigest(), []).append(node)
+        reference_hash = max(digests, key=lambda h: len(digests[h])) if digests else None
+        reference_data = next(
+            (data for _, exists, data in entries
+             if exists and isinstance(data, bytes) and data
+             and hashlib.sha256(data).hexdigest() == reference_hash),
+            b"",
+        ) if reference_hash else b""
+
+        rows = []
+        differing = []
+        read_errors = []
+        for node, exists, data in entries:
+            if not isinstance(data, bytes):
+                read_errors.append((node, data))
+                rows.append([node["index"], "-", "-", f"读取失败: {data}"])
+                continue
+            if not exists:
+                rows.append([node["index"], "-", "-", "文件不存在"])
+                continue
+            if not data:
+                rows.append([node["index"], 0, "-", "空文件"])
+                continue
+            digest = hashlib.sha256(data).hexdigest()
+            if reference_hash is None or digest == reference_hash:
+                result = "一致" if reference_hash else "(无可比对基准)"
+            else:
+                result = "不一致"
+                differing.append((node, reference_data, data))
+            rows.append([node["index"], len(data), short(digest, 12), result])
+
+        render_table(["IDX", "SIZE", "SHA256", "RESULT"], rows)
+
+        missing = [node["index"] for node, exists, data in entries if isinstance(data, bytes) and not exists]
+        empties = [node["index"] for node, exists, data in entries if isinstance(data, bytes) and exists and not data]
+        if missing:
+            print(f"\n文件不存在: {', '.join(str(i) for i in missing)}（节点未启动或未落任何 op）")
+        if empties:
+            print(f"空文件: {', '.join(str(i) for i in empties)}")
+        if read_errors:
+            print("读取失败:")
+            for node, err in read_errors:
+                print(f"  [{node['index']}] {err}")
+
+        if differing:
+            print(f"\n== 与基准不一致的节点: {len(differing)} 个（基准为出现最多的摘要 {short(reference_hash, 12)}）==")
+            for node, ref, cur in differing[:MAX_REPORT_ITEMS]:
+                print(f"[{node['index']}] 长度 {len(ref)} vs {len(cur)}（差 {len(cur) - len(ref)} 字节）")
+                diff = first_line_diff(ref, cur)
+                if diff is None:
+                    print("  行内容相同，差异在行尾/字节级")
+                else:
+                    line_index, ref_line, cur_line = diff
+                    if isinstance(ref_line, list):
+                        print(f"  第 {line_index + 1} 行之后行数不同")
+                    else:
+                        print(f"  首个不同行 #{line_index + 1}:")
+                        print(f"    基准: {shorten(ref_line.decode('utf-8', 'replace'), 80)}")
+                        print(f"    本点: {shorten(cur_line.decode('utf-8', 'replace'), 80)}")
+            if len(differing) > MAX_REPORT_ITEMS:
+                print(f"  ...还有 {len(differing) - MAX_REPORT_ITEMS} 个未打印")
+
+        comparable = [node for node, exists, data in entries
+                      if isinstance(data, bytes) and exists and data]
+        print()
+        print(f"共 {len(nodes)} 个节点，{len(comparable)} 个有非空 user file。")
+        if read_errors:
+            print("结论: 有节点文件读取失败，结果不完整")
+        elif differing:
+            print("结论: 发现不一致")
+        elif len(comparable) <= 1:
+            print("结论: 只有一个（或没有）节点持有非空 user file，无法判断一致性")
+        else:
+            print("结论: 所有持有非空 user file 的节点内容完全一致")
+
     def switch_leader(self):
         leader, body = self.find_leader()
         if not leader:
@@ -1102,7 +1229,7 @@ class Cluster:
         state = (body.get("data") or {}).get("state") or {}
         applied = state.get("index") or 0
         nonce_base = self.meta.get("next_nonce", 1)
-        # the nonce is the dedup key inside state, so a repeated op is silently dropped by State::apply_user_op
+        # the nonce is the dedup key inside state, so a repeated op is silently dropped by State::apply
         # (UserOpNonceExists) -- every request therefore gets its own. expire_index leaves the whole batch enough of
         # a window, otherwise the part not settled yet is cleared early by remove_expired_nonce and becomes reusable again
         expire_index = applied + total + 1000
@@ -1334,23 +1461,48 @@ class Cluster:
 # entry point
 # ---------------------------------------------------------------------------
 
-MENU = """
----- simple cluster ----
-1. 展示所有节点状态
-2. 展示单个节点状态（详细）
-3. 查询指定 index 的交易
-4. 创建 genesis
-5. 启动集群
-6. 启动指定节点
-7. 换主
-8. 提交一个 user op
-9. 灌入一批 user op（并发）
-10. 停所有节点
-11. 停指定节点
-12. 校验 index 范围内的交易是否一致
-13. 展示 p2p 网络拓扑
-0. 退出
-"""
+MENU_ITEMS = [
+    "1. 展示所有节点状态",
+    "2. 展示单个节点状态（详细）",
+    "3. 查询指定 index 的交易",
+    "4. 创建 genesis",
+    "5. 启动集群",
+    "6. 启动指定节点",
+    "7. 换主",
+    "8. 提交一个 user op",
+    "9. 灌入一批 user op（并发）",
+    "10. 停所有节点",
+    "11. 停指定节点",
+    "12. 校验 index 范围内的交易是否一致",
+    "13. 展示 p2p 网络拓扑",
+    "14. 对比所有节点的 user file",
+    "0. 退出",
+]
+
+
+def display_width(text):
+    """terminal columns a string occupies: CJK/full-width counts 2, everything else 1."""
+    return sum(2 if unicodedata.east_asian_width(ch) in ("F", "W") else 1 for ch in text)
+
+
+def pad_display(text, width):
+    return text + " " * max(0, width - display_width(text))
+
+
+def build_menu(items, columns=3):
+    """lay out the menu 3 per line, each column padded to the widest entry in that column."""
+    rows = [items[i:i + columns] for i in range(0, len(items), columns)]
+    widths = [0] * columns
+    for row in rows:
+        for col, cell in enumerate(row):
+            widths[col] = max(widths[col], display_width(cell))
+    lines = []
+    for row in rows:
+        lines.append("  " + "  ".join(pad_display(row[c], widths[c]) for c in range(len(row))))
+    return "\n---- simple cluster ----\n" + "\n".join(lines) + "\n"
+
+
+MENU = build_menu(MENU_ITEMS)
 
 
 def stop_cluster(cluster):
@@ -1460,6 +1612,8 @@ def main():
                 cluster.verify_tx_range()
             elif choice == "13":
                 cluster.show_topology()
+            elif choice == "14":
+                cluster.compare_user_files()
             else:
                 print("没有这个选项")
         except (EOFError, KeyboardInterrupt):

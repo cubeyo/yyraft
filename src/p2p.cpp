@@ -1428,39 +1428,6 @@ MessageBodyProcessor::RetType MessageBodyProcessor::operator()(const message::Se
     return PeerConnection::DisconnectReason::NONE;
 }
 
-// return packed message headed with message header and tailed with signature
-std::string Node::pack_and_sign_message(const message::MessageBody& body)
-{
-    // TODO: serialize header (with empty signature), sign with _privkey, set msg.header.signature
-    message::MessageHeader header;
-    header.magic = message::MSG_MAGIC;
-    header.send_time_in_ms = static_cast<uint64_t>(
-        std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::system_clock::now().time_since_epoch()).count());
-
-    std::ostringstream body_stream;
-    message::pack(body_stream, body);
-    auto body_str = body_stream.str();
-
-    auto body_size = body_str.size();
-    if (body_size > message::MAX_MSG_SIZE)
-    {
-        LOG_FATAL(sLogger)("InvalidBodySize", body_size)("MaxMsgSize", message::MAX_MSG_SIZE);
-        std::terminate();
-    }
-    header.body_size = body_size;
-
-    std::ostringstream header_stream;
-    message::pack(header_stream, header);
-    auto header_str = header_stream.str();
-
-    std::string payload = header_str + body_str;
-    auto signature = encryption::ecdsa_sign(*_privkey, encryption::sha256(payload));
-    std::ostringstream signature_stream;
-    message::pack(signature_stream, signature);
-    return payload + signature_stream.str();
-}
-
 } // namespace p2p
 
 } // namespace yyraft

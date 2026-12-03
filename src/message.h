@@ -549,7 +549,7 @@ struct LeaderHeartbeat
     std::uint64_t index = 0;
     std::uint64_t timestamp = 0;
     std::uint64_t random = 0;
-    // signature = ecdsa_sign(sha256(pack(index) || pack(timestamp) || pack(random)))
+    // signature = sign_digest(sha256(pack(index) || pack(timestamp) || pack(random)))
     encryption::signature_t signature {};
 
     bool empty() const

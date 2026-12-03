@@ -920,7 +920,7 @@ yyasio::Task<Result<void>> TxSegment::setup(State* state)
                 co_return got;
             }
 
-            loaded_state.apply(tx);
+            co_await loaded_state.apply(tx, _scheduler);
             ++applied_count;
             iter.forward();
         }

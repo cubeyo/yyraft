@@ -245,7 +245,7 @@ public:
     {
         if (!_privkey || !encryption::pubkey_from_seckey(*_privkey, &_pubkey))
         {
-            std::cerr << "cannot load a secp256k1 private key from: "
+            std::cerr << "cannot load private key from: "
                       << config.p2p.seckey_file
                       << " (missing, not exactly " << encryption::SECKEY_SIZE
                       << " bytes, or not a valid secret scalar)\n"
@@ -279,8 +279,6 @@ public:
 
     void run();
     yyasio::Task<bool> process_message(const message::Message& msg, PeerConnection* from);
-
-    std::string pack_and_sign_message(const message::MessageBody& body);
 
     void connect_to_peer(const std::string& node_ip, uint16_t port);
     void send_message(const message::MessageBody& msg, PeerConnection* conn);

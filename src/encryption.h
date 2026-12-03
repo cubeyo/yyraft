@@ -243,7 +243,7 @@ using seckey_t = std::array<uint8_t, SECKEY_SIZE>;
 using pubkey_t = std::array<uint8_t, PUBKEY_SIZE>;
 
 // r (32) || s (32) || recovery id (1). the recovery id is what makes
-// ecdsa_recover possible; it is 0..3, not the 27..30 offset some chains use.
+// recover_pubkey possible; it is 0..3, not the 27..30 offset some chains use.
 using signature_t = std::array<uint8_t, SECKEY_SIZE * 2 + 1>;
 
 inline secp256k1_context* context() {
@@ -323,7 +323,7 @@ inline bool fill_random(uint8_t* out, std::size_t size) {
 // whatever secp256k1 will not take as a scalar (zero, or >= the group order). The
 // rejection is a formality -- it fires with probability around 2^-128 -- but it is what
 // makes the result usable everywhere a stored key is: pubkey_from_seckey() on it always
-// succeeds, and ecdsa_sign() never yields the all zero signature it uses for failure.
+// succeeds, and sign_digest() never yields the all zero signature it uses for failure.
 // The public half is one call away rather than returned here, so a caller that only needs
 // the secret does not pay for a point multiplication it will not use.
 // Nothing is reported back. The context is created once at first use and cannot be
@@ -339,7 +339,7 @@ inline seckey_t generate_private_key() {
 // Sign a digest with a deterministic nonce. Any failure leaves an all zero
 // signature, which no public key verifies, so callers do not need to check a
 // length or a return code of their own
-inline signature_t ecdsa_sign(const seckey_t& seckey, const sha256_t& digest) {
+inline signature_t sign_digest(const seckey_t& seckey, const sha256_t& digest) {
   signature_t signature{};
   secp256k1_context* ctx = context();
   if (ctx == nullptr || !seckey_is_valid(seckey)) {
@@ -360,38 +360,16 @@ inline signature_t ecdsa_sign(const seckey_t& seckey, const sha256_t& digest) {
   return signature;
 }
 
-// Verify a signature. libsecp256k1 signs with low s, but its verifier also accepts the
-// high s counterpart (s becomes n - s, and paired with the opposite recovery id it still
-// recovers the same public key). That variant is refused here, so one message has exactly
-// one acceptable signature byte string, which is what a dedup cache, a replay guard or a
-// transaction id built over the signature depends on.
-inline bool ecdsa_verify(const pubkey_t& pubkey, const sha256_t& digest,
-                         const signature_t& signature) {
-  secp256k1_context* ctx = context();
-  if (ctx == nullptr) {
-    return false;
-  }
-  secp256k1_pubkey point;
-  if (secp256k1_ec_pubkey_parse(ctx, &point, pubkey.data(), pubkey.size()) != 1) {
-    return false;
-  }
-  secp256k1_ecdsa_signature parsed;
-  if (secp256k1_ecdsa_signature_parse_compact(
-          ctx, &parsed, signature.data()) != 1) {
-    return false;
-  }
-  secp256k1_ecdsa_signature normalized;
-  if (secp256k1_ecdsa_signature_normalize(ctx, &normalized, &parsed) == 1) {
-    return false;  // the input was high-s
-  }
-  return secp256k1_ecdsa_verify(ctx, &normalized, digest.data(), &point) == 1;
-}
-
 // Recover the signer's public key from the signature alone. This does not
 // authorize anything: the caller still has to accept the recovered key, which
 // for a transaction means checking that its pubkey_hash is a known witness.
-inline bool ecdsa_recover(const sha256_t& digest, const signature_t& signature,
-                          pubkey_t* pubkey) {
+// A high-s signature is refused: libsecp256k1 recovers the same point from the
+// malleated counterpart, so accepting it would let one message carry two
+// different signature byte strings, and the dedup cache and a tx id built over
+// the signature are keyed on those bytes. sign_digest() always emits the low-s
+// form, so this only rejects input from a signer that did not normalize.
+inline bool recover_pubkey(const sha256_t& digest, const signature_t& signature,
+                           pubkey_t* pubkey) {
   secp256k1_context* ctx = context();
   if (ctx == nullptr || pubkey == nullptr) {
     return false;
@@ -399,6 +377,16 @@ inline bool ecdsa_recover(const sha256_t& digest, const signature_t& signature,
   const int recid = signature[SECKEY_SIZE * 2];
   if (recid < 0 || recid > 3) {
     return false;
+  }
+  // normalize() returns 1 when it had to move s to the other half, which is how
+  // a high-s input is recognised without comparing against the order by hand
+  secp256k1_ecdsa_signature plain;
+  if (secp256k1_ecdsa_signature_parse_compact(ctx, &plain, signature.data()) != 1) {
+    return false;
+  }
+  secp256k1_ecdsa_signature normalized;
+  if (secp256k1_ecdsa_signature_normalize(ctx, &normalized, &plain) == 1) {
+    return false;  // the input was high-s
   }
   secp256k1_ecdsa_recoverable_signature parsed;
   if (secp256k1_ecdsa_recoverable_signature_parse_compact(
