@@ -46,18 +46,25 @@ std::string seckey_from_hex(const std::string& hex) {
 constexpr char kSecp256k1OrderHex[] =
     "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141";
 
+// the field layout of the secp256k1 build only: under YYRAFT_SIGNATURE_NONE the same bytes
+// carry a public key and a digest, where neither of these two windows means anything
+#if !YYRAFT_SIGNATURE_NONE
 std::string s_of(const signature_t& sig) { return to_hex(sig.data() + 32, 32); }
+#endif
 
 // the signer a signature recovers to, or an empty string when recovery fails. this is the
 // only identity check the library offers, so every "did this authenticate as X" assertion
-// below is phrased through it.
+// below is phrased through it. under the claim build it phrases a weaker thing -- see
+// NoSignatureSchemeTests -- but the shape of the assertion is the same.
 std::string recovered_signer(const sha256_t& digest, const signature_t& sig) {
     pubkey_t out{};
     return recover_pubkey(digest, sig, &out) ? to_hex(out) : std::string();
 }
 
 // encode r||s as a DER ECDSA_SIG and let openssl verify it against a public key we hand
-// it as a compressed point. this is the independent implementation check.
+// it as a compressed point. this is the independent implementation check, and it is one only
+// the signing build can answer: the claim build never produces an (r, s) pair.
+#if !YYRAFT_SIGNATURE_NONE
 bool openssl_verifies(const pubkey_t& pubkey, const uint8_t digest[32],
                       const signature_t& sig) {
     bool result = false;
@@ -89,6 +96,7 @@ done:
     EC_KEY_free(ec);
     return result;
 }
+#endif
 } // anonymous namespace
 
 BOOST_AUTO_TEST_SUITE(CRC32Tests)
@@ -285,9 +293,11 @@ BOOST_AUTO_TEST_CASE(test_sign_recover_roundtrip) {
     const sha256_t digest = sha256(data);
     auto signature = sign_digest(seckey, digest);
     BOOST_CHECK_EQUAL(signature.size(), 65u);
+#if !YYRAFT_SIGNATURE_NONE
     BOOST_CHECK_NE(to_hex(signature.data(), 32), std::string(64, '0')); // r is not zero
     BOOST_CHECK_NE(s_of(signature), std::string(64, '0'));
     BOOST_CHECK_LE(signature[64], 3);
+#endif
 
     BOOST_CHECK_EQUAL(recovered_signer(digest, signature), to_hex(pubkey));
 
@@ -303,8 +313,9 @@ BOOST_AUTO_TEST_CASE(test_sign_recover_roundtrip) {
     bad_s[63] ^= 0xFF;
     BOOST_CHECK_NE(recovered_signer(digest, bad_s), to_hex(pubkey));
 
-    // the recovery id chooses which candidate point recovery lands on, so a wrong one
-    // points at somebody else
+    // the last byte belongs to what travels on either build, so touching it has to stop
+    // handing back this signer: on the signing build the recovery id picks a different
+    // candidate point, on the claim build the digest the claim named no longer matches
     auto bad_recid = signature;
     bad_recid[64] = uint8_t((signature[64] + 1) % 4);
     BOOST_CHECK_NE(recovered_signer(digest, bad_recid), to_hex(pubkey));
@@ -344,6 +355,7 @@ BOOST_AUTO_TEST_CASE(test_recover_returns_the_signer) {
 
 // every signature we emit has to be the normalized one already, otherwise recovery is
 // ambiguous for our own messages
+#if !YYRAFT_SIGNATURE_NONE
 BOOST_AUTO_TEST_CASE(test_signing_always_emits_low_s) {
     BIGNUM* n = nullptr;
     BOOST_REQUIRE(BN_hex2bn(&n, kSecp256k1OrderHex) > 0);
@@ -362,9 +374,11 @@ BOOST_AUTO_TEST_CASE(test_signing_always_emits_low_s) {
     BN_free(half);
     BN_free(n);
 }
+#endif
 
 // cross implementation check: openssl verifies the DER form of our signature against our
 // compressed public key, and rejects the malleated one because we refuse to emit it
+#if !YYRAFT_SIGNATURE_NONE
 BOOST_AUTO_TEST_CASE(test_signature_verifies_under_openssl) {
     seckey_t seckey = {};
     std::string bytes = seckey_from_hex(
@@ -386,6 +400,7 @@ BOOST_AUTO_TEST_CASE(test_signature_verifies_under_openssl) {
     auto foreign = sign_digest(other, digest);
     BOOST_CHECK(!openssl_verifies(pubkey, digest.data(), foreign));
 }
+#endif
 
 BOOST_AUTO_TEST_CASE(test_pubkey_hash_is_sha256_of_the_compressed_point) {
     seckey_t seckey = {};
@@ -545,3 +560,114 @@ BOOST_AUTO_TEST_CASE(test_signature_layout) {
 }
 
 BOOST_AUTO_TEST_SUITE_END()
+
+// ============================================================================
+// the claim scheme, compiled in by -DYYRAFT_SIGNATURE_NONE=ON
+//
+// Same two entry points, no curve maths behind them: what travels in place of a signature
+// is the sender's own public key followed by the digest it says it spoke for. These cases
+// pin the shape of that -- and, in the last one, the one thing it does not do.
+// ============================================================================
+#if YYRAFT_SIGNATURE_NONE
+BOOST_AUTO_TEST_SUITE(NoSignatureSchemeTests)
+
+BOOST_AUTO_TEST_CASE(test_claim_layout) {
+    seckey_t seckey = {};
+    seckey[31] = 11;
+    pubkey_t pubkey{};
+    BOOST_REQUIRE(pubkey_from_seckey(seckey, &pubkey));
+
+    const sha256_t digest = sha256("a claim names a key and a message");
+    const signature_t signature = sign_digest(seckey, digest);
+
+    BOOST_CHECK_EQUAL(to_hex(signature.data(), PUBKEY_SIZE), to_hex(pubkey));
+    BOOST_CHECK_EQUAL(to_hex(signature.data() + PUBKEY_SIZE, digest.size()), to_hex(digest));
+    // filled end to end, which is what lets one message definition serve both builds
+    BOOST_CHECK_NE(to_hex(signature.data() + PUBKEY_SIZE, digest.size()),
+                   std::string(digest.size() * 2, '0'));
+}
+
+// one node's claims differ from message to message. the dedup cache, the feed queues and the
+// unapplied journal all key on these bytes, so a constant per node would fold that node's
+// votes on ten transactions into a single entry
+BOOST_AUTO_TEST_CASE(test_claims_vary_per_message_and_per_key) {
+    seckey_t mine = {};
+    mine[31] = 12;
+    seckey_t other = {};
+    other[31] = 13;
+    const sha256_t digest = sha256("one payload, two keys");
+
+    const signature_t here = sign_digest(mine, digest);
+    const signature_t next_message = sign_digest(mine, sha256("the next payload"));
+    const signature_t other_key = sign_digest(other, digest);
+    BOOST_CHECK_NE(to_hex(here), to_hex(next_message));
+    BOOST_CHECK_NE(to_hex(here), to_hex(other_key));
+
+    // ...and each is still read back as the key that produced it, so a vote set built out of
+    // these bytes holds one entry per signer rather than one per node
+    pubkey_t mine_pub{};
+    pubkey_t other_pub{};
+    BOOST_REQUIRE(pubkey_from_seckey(mine, &mine_pub));
+    BOOST_REQUIRE(pubkey_from_seckey(other, &other_pub));
+    BOOST_CHECK_EQUAL(recovered_signer(digest, here), to_hex(mine_pub));
+    BOOST_CHECK_EQUAL(recovered_signer(digest, other_key), to_hex(other_pub));
+}
+
+// a claim only speaks for the message it was built over: relayed onto another one, the
+// digest beside the key no longer matches and the read is refused
+BOOST_AUTO_TEST_CASE(test_a_claim_only_speaks_for_its_own_digest) {
+    seckey_t seckey = {};
+    seckey[31] = 21;
+    pubkey_t pubkey{};
+    BOOST_REQUIRE(pubkey_from_seckey(seckey, &pubkey));
+
+    const sha256_t digest = sha256("the message the claim was made for");
+    const signature_t signature = sign_digest(seckey, digest);
+
+    pubkey_t recovered{};
+    BOOST_REQUIRE(recover_pubkey(digest, signature, &recovered));
+    BOOST_CHECK_EQUAL(to_hex(recovered), to_hex(pubkey));
+    BOOST_CHECK(!recover_pubkey(sha256("some other message"), signature, &recovered));
+}
+
+// the all zero form a refused sign leaves behind, and a prefix the curve does not use, are
+// both refused on the way back rather than coming out as some key of nobody
+BOOST_AUTO_TEST_CASE(test_malformed_claims_are_refused) {
+    const sha256_t digest = sha256("refuse me");
+    pubkey_t recovered{};
+    BOOST_CHECK(!recover_pubkey(digest, signature_t{}, &recovered));
+
+    seckey_t seckey = {};
+    seckey[31] = 22;
+    const signature_t signature = sign_digest(seckey, digest);
+    pubkey_t claimed{};
+    memcpy(claimed.data(), signature.data(), PUBKEY_SIZE);
+    BOOST_REQUIRE(pubkey_is_valid(claimed)); // so the refusal below is about the prefix alone
+
+    signature_t bad_prefix = signature;
+    bad_prefix[0] = 0x04;
+    BOOST_CHECK(!recover_pubkey(digest, bad_prefix, &recovered));
+}
+
+// the cost of the scheme, pinned so it cannot be read back as authentication later: the key
+// that comes out is whatever the bytes name, and any node can name any key. the witness
+// check raft.cpp runs on the answer degrades to "the name it gave is on the list"
+BOOST_AUTO_TEST_CASE(test_a_claim_authenticates_nobody) {
+    seckey_t mine = {};
+    mine[31] = 23;
+    seckey_t theirs = {};
+    theirs[31] = 24;
+    pubkey_t their_pub{};
+    BOOST_REQUIRE(pubkey_from_seckey(theirs, &their_pub));
+
+    const sha256_t digest = sha256("a message I never held their key for");
+    signature_t named{};
+    memcpy(named.data(), their_pub.data(), PUBKEY_SIZE);
+    memcpy(named.data() + PUBKEY_SIZE, digest.data(), digest.size());
+
+    BOOST_CHECK_NE(recovered_signer(digest, sign_digest(mine, digest)), to_hex(their_pub));
+    BOOST_CHECK_EQUAL(recovered_signer(digest, named), to_hex(their_pub));
+}
+
+BOOST_AUTO_TEST_SUITE_END()
+#endif  // YYRAFT_SIGNATURE_NONE

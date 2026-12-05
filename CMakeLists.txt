@@ -21,6 +21,17 @@ if(YYRAFT_ENABLE_WARNINGS)
     add_compile_options(-Wall -Wextra)
 endif()
 
+# Compile-time swap for the signature scheme (see src/encryption.h). With this ON the signature
+# field carries the sender's public key and the digest beside it instead of a secp256k1 signature,
+# so nothing authenticates a message any more: a benchmark build, not a build for a network you do
+# not control. encryption.h is header-only and the switch changes what its inline functions do, so
+# every translation unit has to see it -- hence add_compile_definitions at the top level rather
+# than a target property.
+option(YYRAFT_SIGNATURE_NONE "Write pubkey||digest into the signature field instead of signing" OFF)
+if(YYRAFT_SIGNATURE_NONE)
+    add_compile_definitions(YYRAFT_SIGNATURE_NONE=1)
+endif()
+
 # -isystem is spelled out here rather than asked for via 
 # target_include_directories(... SYSTEM ...) because that
 # keyword needs CMake 3.25

@@ -242,9 +242,15 @@ constexpr std::size_t PUBKEY_SIZE = 33;
 using seckey_t = std::array<uint8_t, SECKEY_SIZE>;
 using pubkey_t = std::array<uint8_t, PUBKEY_SIZE>;
 
-// r (32) || s (32) || recovery id (1). the recovery id is what makes
-// recover_pubkey possible; it is 0..3, not the 27..30 offset some chains use.
+// 65 bytes in either scheme, so the wire layout does not move when the build switches:
+//   secp256k1 (default): r (32) || s (32) || recovery id (1). the recovery id is what makes
+//   recover_pubkey possible; it is 0..3, not the 27..30 offset some chains use.
+//   YYRAFT_SIGNATURE_NONE: public key (33) || the digest the claim was made for (32).
 using signature_t = std::array<uint8_t, SECKEY_SIZE * 2 + 1>;
+
+// both schemes fill the field exactly, which is what lets one message definition serve both
+static_assert(PUBKEY_SIZE + sizeof(sha256_t) == sizeof(signature_t),
+              "the signature field has to hold a public key and a digest for either scheme");
 
 inline secp256k1_context* context() {
   struct Holder {
@@ -336,6 +342,79 @@ inline seckey_t generate_private_key() {
   return seckey;
 }
 
+#if YYRAFT_SIGNATURE_NONE
+// ============================================================================
+// the no-signature scheme, selected at build time (-DYYRAFT_SIGNATURE_NONE=ON)
+//
+// Nothing here signs. The field that travels in place of a signature carries the sender's own
+// claim: its 33 byte compressed public key followed by the 32 byte digest the message was built
+// over. What it buys is the curve maths on the ingest side, the side that scales with the number
+// of peers: recovering a key is a point multiplication and a modular inverse, where this is a
+// memcpy. What it costs is authentication. These bytes bind to no sender, so any node can name
+// any key, and the witness check raft.cpp runs on the result degrades to "the name it gave is on
+// the list". This is a build for measuring and for driving a network you control, not a build for
+// a network you do not.
+//
+// The digest travels beside the key for two reasons the callers depend on. It keeps one node's
+// signatures different from message to message, which is what the dedup cache, the feed queues and
+// the unapplied journal key on: a constant byte string per node would fold one node's votes on ten
+// transactions into a single entry. And it lets recover_pubkey refuse a claim relayed onto another
+// message -- the same shape of check the ECDSA path gives, minus the authentication.
+// ============================================================================
+
+// The public key is derived from the secret here rather than handed in, so every caller keeps the
+// signature it already has. That is one point multiplication, against the one a sign costs and the
+// one a recover costs on the other build. A secret the curve will not take leaves the all zero
+// signature, which recover_pubkey below refuses because 0x00 is not a prefix the curve uses: the
+// failure form is the same one the signing path has.
+inline signature_t sign_digest(const seckey_t& seckey, const sha256_t& digest) {
+  signature_t signature{};
+  secp256k1_context* ctx = context();
+  if (ctx == nullptr) {
+    return signature;
+  }
+  secp256k1_pubkey point;
+  if (secp256k1_ec_pubkey_create(ctx, &point, seckey.data()) != 1) {
+    return signature;
+  }
+  size_t len = PUBKEY_SIZE;
+  if (secp256k1_ec_pubkey_serialize(ctx, signature.data(), &len, &point,
+                                    SECP256K1_EC_COMPRESSED) != 1 ||
+      len != PUBKEY_SIZE) {
+    return signature_t{};
+  }
+  std::memcpy(signature.data() + PUBKEY_SIZE, digest.data(), digest.size());
+  return signature;
+}
+
+// Read the claim back. Nothing authorizes it: as on the other build the caller still has to
+// accept the key it got, which for a transaction means checking that its pubkey_hash is a known
+// witness -- a check that can no longer tell a witness from someone who named one.
+inline bool recover_pubkey(const sha256_t& digest, const signature_t& signature,
+                           pubkey_t* pubkey) {
+  if (pubkey == nullptr) {
+    return false;
+  }
+  pubkey_t claimed {};
+  std::memcpy(claimed.data(), signature.data(), PUBKEY_SIZE);
+  // refuses the all zero form a failed sign_digest leaves behind, along with anything that is
+  // not a point at all: 0x00 is not a prefix the curve uses
+  if (!pubkey_is_valid(claimed)) {
+    return false;
+  }
+  // the claim has to name the message it is arriving on
+  if (std::memcmp(signature.data() + PUBKEY_SIZE, digest.data(), digest.size()) != 0) {
+    return false;
+  }
+  *pubkey = claimed;
+  return true;
+}
+
+#else
+// ============================================================================
+// secp256k1: the field really does hold a signature over the digest
+// ============================================================================
+
 // Sign a digest with a deterministic nonce. Any failure leaves an all zero
 // signature, which no public key verifies, so callers do not need to check a
 // length or a return code of their own
@@ -404,6 +483,7 @@ inline bool recover_pubkey(const sha256_t& digest, const signature_t& signature,
                                        SECP256K1_EC_COMPRESSED) == 1 &&
          len == pubkey->size();
 }
+#endif  // YYRAFT_SIGNATURE_NONE
 
 // ============================================================================
 // key files and identity
