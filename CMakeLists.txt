@@ -54,6 +54,40 @@ if(LIBPTHREAD_STATIC)
     target_link_libraries(yyraft PUBLIC ${LIBPTHREAD_STATIC})
 endif()
 
+# Swap the process allocator for tcmalloc. Nothing in src/ knows about this: tcmalloc takes over
+# malloc and operator new by symbol interposition, so it is purely a link decision. It sits on
+# yyraft's interface rather than on the demo targets alone so that the unit tests, the tools and
+# the node binary all measure the same allocator -- an option that changes behaviour in only some
+# of them is worse than no option.
+#
+# OFF by default: this is a performance knob, and glibc's malloc is what the library has been
+# validated against. Requires libgoogle-perftools-dev (or any install that provides the
+# unversioned libtcmalloc.so); the runtime-only soname is accepted as a fallback.
+option(YYRAFT_TCMALLOC "Link against tcmalloc instead of the libc allocator" OFF)
+if(YYRAFT_TCMALLOC)
+    # tcmalloc and the address sanitizer both interpose allocation, so one of them silently wins
+    # depending on link order -- and this project's CMAKE_CXX_FLAGS has carried -fsanitize=address
+    # before. a hard stop beats a benchmark run measuring the wrong allocator.
+    foreach(flag_var CMAKE_CXX_FLAGS CMAKE_C_FLAGS CMAKE_EXE_LINKER_FLAGS)
+        if("${${flag_var}}" MATCHES "fsanitize")
+            message(FATAL_ERROR "YYRAFT_TCMALLOC cannot be used with -fsanitize in ${flag_var}: "
+                                "the sanitizer and tcmalloc both interpose malloc")
+        endif()
+    endforeach()
+
+    find_library(TCMALLOC_LIBRARY NAMES tcmalloc)
+    if(NOT TCMALLOC_LIBRARY)
+        find_file(TCMALLOC_LIBRARY NAMES libtcmalloc.so.4
+                  PATHS /usr/lib/x86_64-linux-gnu /lib/x86_64-linux-gnu /usr/lib /lib)
+    endif()
+    if(NOT TCMALLOC_LIBRARY)
+        message(FATAL_ERROR "YYRAFT_TCMALLOC is ON but no libtcmalloc was found "
+                            "(install libgoogle-perftools-dev)")
+    endif()
+    message(STATUS "Using tcmalloc: ${TCMALLOC_LIBRARY}")
+    target_link_libraries(yyraft PUBLIC ${TCMALLOC_LIBRARY})
+endif()
+
 # Unit tests (optional, enable with -DBUILD_TESTING=ON)
 option(BUILD_TESTING "Build unit tests" OFF)
 if(BUILD_TESTING)
