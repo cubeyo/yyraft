@@ -28,8 +28,9 @@
 //   * CleanupGuard's "remove <dir> did not run" branch, which needs run_in_thread itself
 //     to fail (a stopped scheduler); everything else it reports is covered, including the
 //     two branches that are supposed to stay quiet.
-//   * the *ec of get_file_list_async is only run_in_thread's own result: it stays 0 when
-//     the directory is missing or unreadable, because get_file_list swallows its
+//   * the *ec of get_file_list_async only says whether run_in_thread handed the walk to a worker
+//     (ECANCELED when it never ran): it stays 0 when the directory is missing or unreadable,
+//     because get_file_list swallows its
 //     std::error_code. The async suite records that as it is, since callers branch on it.
 
 #define BOOST_TEST_MODULE ToolTest
@@ -141,6 +142,8 @@ public:
             _init_error = _sched->init(64);
             if (_init_error == yyasio::YYASIO_OK)
             {
+                // run_in_thread's worker pool, built on the ring thread before any coroutine starts
+                _sched->create_thread_pool(5);
                 // detach() starts the coroutine here, on the ring thread; it returns as
                 // soon as the driver suspends on its first io_uring await.
                 auto task = (*fn_keep)(_sched.get());
@@ -1681,8 +1684,9 @@ BOOST_AUTO_TEST_CASE(test_get_file_list_async_matches_the_sync_walk)
         "depth 0, both forms");
     BOOST_CHECK_EQUAL(rep.files.size(), 5u);
 
-    // What ec says, recorded as it is rather than as one would like it to be: ec is
-    // run_in_thread's own result, so it is 0 for all four calls above -- including the one
+    // What ec says, recorded as it is rather than as one would like it to be: ec says whether
+    // run_in_thread handed the walk over (YYASIO_OK leaves 0, anything else becomes ECANCELED), so
+    // it is 0 for all four calls above -- including the one
     // for a directory that does not exist. It says nothing about the listing, because
     // get_file_list swallows its std::error_code: "cannot read this directory" and "nothing
     // in here" both arrive as ec == 0 with an empty list, which is how a caller ends up

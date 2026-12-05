@@ -545,12 +545,14 @@ yyasio::Task<Result<void>> SegmentHelper::create_segment(const State& state)
             return user_node->take_snapshot(user_dir);
         });
 
-    if (thread_ret != 0 || !user_suc)
+    if (thread_ret != yyasio::YYASIO_OK || !user_suc)
     {
+        // user_suc only carries an answer when the worker ran: a refused hand-off leaves it
+        // default constructed, which is the same false a failing take_snapshot returns
         LOG_ERROR(sLogger)
             ("Event", "TakeUserSnapshotFailed")
             ("Dir", user_snapshot_dir)
-            ("Ret", thread_ret)
+            ("ThreadError", tool::yyasio_error_name(thread_ret))
             ("Suc", user_suc);
         co_await guard.cleanup();
         co_return Result<void>(ErrCode::IOError);
@@ -883,15 +885,16 @@ yyasio::Task<Result<void>> TxSegment::setup(State* state)
             }
             return user_node->load_snapshot(user_snapshot_dir);
         });
-    if (thread_ret != 0 || !user_suc)
+    if (thread_ret != yyasio::YYASIO_OK || !user_suc)
     {
         LOG_ERROR(sLogger)
             ("Event", "LoadUserSnapshotFailed")
             ("Dir", std::string(kUserSnapshotDir))
-            ("Ret", thread_ret)
+            ("ThreadError", tool::yyasio_error_name(thread_ret))
             ("Suc", user_suc);
         co_await guard.cleanup();
-        co_return Result<void>(thread_ret != 0 ? ErrCode::IOError : ErrCode::UserError);
+        co_return Result<void>(
+            thread_ret != yyasio::YYASIO_OK ? ErrCode::IOError : ErrCode::UserError);
     }
 
     // replay: the cursor walks the set from the index after the snapshot to its last record. each

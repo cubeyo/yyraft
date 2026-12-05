@@ -50,6 +50,26 @@ inline message::TransactionIdType get_tx_id(const message::Transaction& tx)
     return encryption::sha256(oss.str());
 }
 
+/// \brief name a yyasio::ErrorCode, the code run_in_thread reports for the hand-off itself
+///        it is not an errno, so strerror() would print something unrelated to what happened
+inline const char* yyasio_error_name(yyasio::ErrorCode code)
+{
+    switch (code)
+    {
+    case yyasio::YYASIO_OK:
+        return "ok";
+    case yyasio::YYASIO_INIT_ERROR:
+        return "scheduler init error";
+    case yyasio::YYASIO_SUBMIT_ERROR:
+        return "submit error";
+    case yyasio::YYASIO_SCHEDULER_STOPPED:
+        return "scheduler stopped";
+    case yyasio::YYASIO_CHILD_EXCEPT:
+        return "worker threw";
+    }
+    return "unknown scheduler error";
+}
+
 template  <size_t N>
 inline static std::string hexlify(const std::array<uint8_t, N>& bytes)
 {
@@ -363,7 +383,9 @@ inline yyasio::Task<std::vector<std::string>> get_file_list_async(yyasio::Schedu
         scheduler, [&dir, max_depth, directory_only]() -> std::vector<std::string> {
         return get_file_list(dir, max_depth, directory_only);
     });
-    *ec = ret;
+    // ret is the hand-off code rather than an errno, and the callers of this ec print it with
+    // strerror(): a worker that never ran is reported as ECANCELED, what the code used to carry
+    *ec = (ret != yyasio::YYASIO_OK) ? ECANCELED : 0;
     co_return std::move(file_list);
 }
 
@@ -449,7 +471,8 @@ inline std::vector<std::string> get_file_list(int dirfd)
 // neither a regular file nor a directory (a symlink, a socket) is left out either way.
 //
 // <ec> is the first error the listing hit -- the errno of the readdir sequence or of a directory that
-// could not be opened, or the negative errno of run_in_thread failing to start the worker at all.
+// could not be opened, or ECANCELED when run_in_thread never started the worker at all (the hand-off
+// code it reports is a yyasio::ErrorCode, not an errno, so it is translated rather than passed through).
 // A subdirectory that cannot be read costs its own contents and nothing else, the way
 // skip_permission_denied behaves in the path version. Unlike that version, an empty result with
 // ec == 0 means an empty directory, which is a state callers have to tell apart.
@@ -579,8 +602,10 @@ inline yyasio::Task<std::vector<std::string>> get_file_list_by_fd_async(
         return { err, std::move(names) };
     });
 
-    // a worker that never ran is what run_in_thread reports; otherwise the listing's own errno
-    *ec = (thread_ret != 0) ? thread_ret : result.first;
+    // a worker that never ran is what run_in_thread reports, as a yyasio::ErrorCode: it becomes
+    // ECANCELED here so that <ec> stays one errno channel for the caller to print and to put in a
+    // Result. otherwise the listing's own errno
+    *ec = (thread_ret != yyasio::YYASIO_OK) ? ECANCELED : result.first;
     co_return std::move(result.second);
 }
 
@@ -625,8 +650,8 @@ public:
         for (const auto& dir : dirs_to_remove)
         {
             // two separate silences to break: the worker's own error, and run_in_thread
-            // failing to even start the worker (a negative ret, e.g. the scheduler is being
-            // stopped), which would otherwise look exactly like a successful removal
+            // failing to even start the worker (a code other than YYASIO_OK, e.g. the scheduler
+            // is being stopped), which would otherwise look exactly like a successful removal
             auto [ret, err] = co_await yyasio::run_in_thread<int>(scheduler, [&dir]() -> int {
                 std::error_code ec;
                 assert (dir != "/");
@@ -636,10 +661,10 @@ public:
                 // removal is expected to delete nothing and must stay quiet
                 return ec.value();
             });
-            if (ret != 0)
+            if (ret != yyasio::YYASIO_OK)
             {
                 std::cerr << "CleanupGuard: remove " << dir
-                          << " did not run: " << strerror(-ret) << std::endl;
+                          << " did not run: " << yyasio_error_name(ret) << std::endl;
             }
             else if (err != 0)
             {
@@ -688,10 +713,10 @@ public:
                 std::filesystem::remove_all(dir, ec);
                 return ec.value();
             });
-            if (ret != 0)
+            if (ret != yyasio::YYASIO_OK)
             {
                 std::cerr << "CleanupGuard: remove " << name << " in fd " << parent_fd
-                          << " did not run: " << strerror(-ret) << std::endl;
+                          << " did not run: " << yyasio_error_name(ret) << std::endl;
             }
             else if (err != 0)
             {

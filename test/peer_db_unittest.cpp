@@ -107,6 +107,8 @@ struct SchedulerFixture
         thread = std::thread([s = sched, started]() {
             auto err = s->init(64);
             (void)err;
+            // run_in_thread's worker pool, on the ring thread before run() starts
+            s->create_thread_pool(5);
             started->set_value();
             s->run();
         });
@@ -1127,6 +1129,8 @@ BOOST_AUTO_TEST_CASE(test_store_load_persist_connect_state)
         inited = sched->init(64) == yyasio::YYASIO_OK;
         if (!inited)
             return;
+        // run_in_thread's worker pool, on the thread that runs the ring
+        sched->create_thread_pool(5);
 
         auto body = [](yyasio::Scheduler* s, const std::string& file, bool* result)
             -> yyasio::Task<void>

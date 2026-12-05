@@ -3,6 +3,7 @@
 #include <cassert>
 #include <cerrno>
 #include <chrono>
+#include <condition_variable>
 #include <limits>
 #include <cstdint>
 #include <cstring>
@@ -10,11 +11,13 @@
 #include <iostream>
 #include <coroutine>
 #include <functional>
+#include <mutex>
 #include <vector>
 #include <climits>
 #include <queue>
 #include <memory>
 #include <set>
+#include <optional>
 #include <unistd.h>
 #include <sys/poll.h>
 #include <sys/socket.h>
@@ -108,7 +111,7 @@ inline void print_hardware_stack()
             continue;
         }
 
-        // demangle c++符号
+        // demangle the C++ symbol name
         int status;
         char* demangled = abi::__cxa_demangle(sym, nullptr, nullptr, &status);
         if (status == 0 && demangled)
@@ -276,7 +279,9 @@ enum ErrorCode
 {
     YYASIO_OK = 0,
     YYASIO_INIT_ERROR,
-    YYASIO_SUBMIT_ERROR
+    YYASIO_SUBMIT_ERROR,
+    YYASIO_SCHEDULER_STOPPED,
+    YYASIO_CHILD_EXCEPT
 };
 
 // One coroutine can co_await on this Event
@@ -465,6 +470,120 @@ inline detail::CoroIdAwaiter current_coro_id()
 {
     return detail::CoroIdAwaiter();
 }
+
+namespace detail
+{
+
+// Worker pool used by Scheduler::run_in_thread to amortize pthread_create.
+// The task queue is intentionally unbounded: submit() runs on the ring thread
+// (SINGLE_ISSUER) and must NEVER block, otherwise the whole scheduler stalls.
+// Callers rely on their own admission control (how many coroutines exist) to
+// keep memory in check. stop() drains the queue before workers exit so that no
+// already-submitted task is silently dropped.
+class ThreadPool
+{
+public:
+    explicit ThreadPool(size_t num_threads)
+    {
+        _threads.reserve(num_threads);
+        for (size_t i = 0; i < num_threads; ++i)
+        {
+            _threads.emplace_back([this] {
+                run();
+            });
+        }
+    }
+
+    ~ThreadPool() { stop(); }
+
+    ThreadPool(const ThreadPool&) = delete;
+    ThreadPool& operator=(const ThreadPool&) = delete;
+    ThreadPool(ThreadPool&&) = delete;
+    ThreadPool& operator=(ThreadPool&&) = delete;
+
+    // Non-blocking: pushes under the queue mutex and returns. `_is_running` is
+    // only read/written while holding _pending_tasks_mutex, so the mutex (not
+    // an atomic) provides the happens-before with the workers' CV predicate.
+    // Returns false only when the pool has already stopped; caller is expected
+    // to fall back to spawning a dedicated thread so the task is not lost.
+    bool submit(std::function<void()>&& task)
+    {
+        std::lock_guard<std::mutex> lock(_pending_tasks_mutex);
+        if (!_is_running)
+        {
+            return false;
+        }
+        _pending_tasks.push(std::move(task));
+        _pending_tasks_cv.notify_one();
+        return true;
+    }
+
+    // Idempotent. Sets stop under the mutex so waiting workers observe it
+    // through the CV predicate, wakes them all, then joins. Must NOT be
+    // called from one of the worker threads (self-join would deadlock).
+    void stop()
+    {
+        {
+            std::lock_guard<std::mutex> lock(_pending_tasks_mutex);
+            _is_running = false;
+        }
+        _pending_tasks_cv.notify_all();
+        for (auto& t : _threads)
+        {
+            if (t.joinable())
+                t.join();
+        }
+        _threads.clear();
+    }
+
+private:
+    void run()
+    {
+        while (true)
+        {
+            std::function<void()> task;
+            {
+                std::unique_lock<std::mutex> lock(_pending_tasks_mutex);
+                _pending_tasks_cv.wait(lock, [this] {
+                    return !_is_running || !_pending_tasks.empty();
+                });
+                if (_pending_tasks.empty())
+                {
+                    // !_is_running && drained -> exit. Any queued task has
+                    // already been picked up by some worker, so nothing drops.
+                    return;
+                }
+                task = std::move(_pending_tasks.front());
+                _pending_tasks.pop();
+            }
+            // Run outside the queue lock: the ring thread must not wait on
+            // _func() latency to submit, and unrelated tasks across workers
+            // must not serialize on the queue mutex.
+            //
+            // Defensive try/catch: ThreadAwaiter tasks already swallow user
+            // lambda throws inside their own body, so this fires only for
+            // future/other task submitters. Swallowing here keeps the worker
+            // alive -- an escaping exception would std::terminate the process
+            // and strand every pending ticket in coros_waiting_for_extern_wakeup.
+            try {
+                task();
+            } catch (const std::exception& e) {
+                std::cerr << "yyasio ThreadPool: task threw std::exception: "
+                          << e.what() << "\n";
+            } catch (...) {
+                std::cerr << "yyasio ThreadPool: task threw unknown exception\n";
+            }
+        }
+    }
+
+    bool _is_running = true;
+    std::vector<std::thread> _threads;
+    std::mutex _pending_tasks_mutex;
+    std::condition_variable _pending_tasks_cv;
+    std::queue<std::function<void()>> _pending_tasks;
+};
+
+} // namespace detail
 
 struct FinalAwaiter {
     std::coroutine_handle<> continuation;
@@ -834,19 +953,58 @@ public:
         status = Stopping;
     }
 
-    // register a coro waiting for a external wakeup
-    int register_coro_waiting_extern(std::coroutine_handle<> coro, std::uint64_t* ticket)
+    // Create the persistent worker pool used by run_in_thread. Must be called
+    // on the ring thread, typically right after init() and before run().
+    // Idempotent-ish: a second call is a no-op with a warning rather than a
+    // silent replacement (which would leave the old pool's threads dangling
+    // until the Scheduler itself dies).
+    void create_thread_pool(size_t thread_cnt)
+    {
+        assert(is_on_ring_thread() && "Scheduler::create_thread_pool() must be called on the init()/run() thread");
+        if (thread_cnt == 0)
+        {
+            std::cerr << "Scheduler::create_thread_pool: thread_cnt must be > 0, ignored\n";
+            return;
+        }
+        if (_thread_pool)
+        {
+            std::cerr << "Scheduler::create_thread_pool: thread pool already created, ignored\n";
+            return;
+        }
+        _thread_pool = std::make_unique<detail::ThreadPool>(thread_cnt);
+    }
+
+    bool has_thread_pool() const noexcept { return static_cast<bool>(_thread_pool); }
+
+    // Called from ThreadAwaiter::await_suspend, i.e. on the ring thread.
+    // Never blocks: pushes into the unbounded queue under a short mutex. If
+    // the pool is missing (user did not call create_thread_pool) or has
+    // already stopped, returns false so the caller can fall back to spawning
+    // a dedicated std::thread and still deliver the ticket.
+    bool submit_thread_task(std::function<void()>&& task)
+    {
+        assert(is_on_ring_thread() && "Scheduler::submit_thread_task() must run on the init()/run() thread");
+        if (!_thread_pool)
+            return false;
+        return _thread_pool->submit(std::move(task));
+    }
+
+    // register a coro waiting for a external wakeup.
+    // Returns YYASIO_OK on success (ticket written into *ticket), or
+    // YYASIO_SCHEDULER_STOPPED if the ring is no longer accepting IO.
+    // ThreadAwaiter stores the return value directly as the await_resume rc.
+    ErrorCode register_coro_waiting_extern(std::coroutine_handle<> coro, std::uint64_t* ticket)
     {
         assert(is_on_ring_thread() && "Scheduler::register_coro_waiting_for_thread() must be called on the init() thread (SINGLE_ISSUER)");
 
         if (!is_accepting_io())
         {
-            return -ECANCELED;
+            return YYASIO_SCHEDULER_STOPPED;
         }
         auto index = wakeup_tickets++;
         coros_waiting_for_extern_wakeup[index] = coro;
         *ticket = index;
-        return 0;
+        return YYASIO_OK;
     }
 
     // This function is called from the external worker thread
@@ -1173,6 +1331,16 @@ private:
     void do_recycle()
     {
         assert (is_on_ring_thread() && "Scheduler::do_recycle() must run on the init()/run() thread");
+        // run() only drops here when coros_waiting_for_extern_wakeup is empty,
+        // which implies every pool task has already finished _func() and
+        // written its ticket. stop() has nothing left to drain; it just wakes
+        // the idle workers and joins them. Do it while control_pipe is still
+        // open in case the last ticket write is still settling.
+        if (_thread_pool)
+        {
+            _thread_pool->stop();
+            _thread_pool.reset();
+        }
         io_uring_queue_exit(&ring);
         close(control_pipe[0]);
         close(control_pipe[1]);
@@ -1243,6 +1411,11 @@ private:
 
     // Thread that owns the ring, recorded by init(); value-initialized means "nobody yet".
     std::atomic<std::thread::id> ring_owner {};
+
+    // Optional persistent worker pool for run_in_thread. nullptr means
+    // run_in_thread falls back to spawning a dedicated std::thread per call.
+    std::unique_ptr<detail::ThreadPool> _thread_pool;
+
     uint64_t tot_sched_time = 0;
     uint64_t tot_sched_count = 0;
     uint64_t tot_submit_items = 0;
@@ -1615,7 +1788,13 @@ class ThreadAwaiter
         "T must be void, or default constructible + move constructible + move assignable");
 
     using result_type = std::conditional_t<std::is_void_v<T>, std::monostate, T>;
-    using ret_type = std::conditional_t<std::is_void_v<T>, int, std::tuple<int, T>>;
+    // await_resume() contract:
+    //   T=void   -> ErrorCode (YYASIO_OK / YYASIO_SCHEDULER_STOPPED / YYASIO_CHILD_EXCEPT)
+    //   T!=void  -> std::tuple<ErrorCode, T>; when rc != YYASIO_OK the T slot is
+    //               default-constructed, so callers must check rc before touching it.
+    using ret_type = std::conditional_t<std::is_void_v<T>,
+                                        ErrorCode,
+                                        std::tuple<ErrorCode, T>>;
 
 public:
     explicit ThreadAwaiter(Scheduler* scheduler, std::function<T()>&& func)
@@ -1626,23 +1805,41 @@ public:
     {
         std::uint64_t ticket = 0;
         ret = _scheduler->register_coro_waiting_extern(coro, &ticket);
-        if (ret < 0)
+        if (ret != YYASIO_OK)
         {
             return false;
         }
-        _thread = std::thread([this, ticket] {
-            if constexpr (std::is_void_v<T>)
-                _func();
-            else
-                result = _func();
-            _scheduler->wakeup_coro_by_ticket(ticket);
-        });
+
+        // Build two independent task closures rather than moving one into
+        // submit_thread_task and reusing it in the fallback branch: the
+        // temporary std::function passed by rvalue-ref may or may not have
+        // been consumed by submit (it isn't when the pool is absent), which
+        // would leave the local lambda in a moved-from state.
+        if (_scheduler->submit_thread_task(std::function<void()>(
+                [this, ticket] { run_and_notify(ticket); })))
+        {
+            // Pool owns execution; await_resume() must NOT join a thread we
+            // never created.
+            _used_pool = true;
+        }
+        else
+        {
+            // Fallback: pool absent or stopping. Dedicated std::thread,
+            // joined in await_resume. Same run_and_notify body, so both
+            // paths surface exceptions identically (as YYASIO_CHILD_EXCEPT).
+            _thread = std::thread([this, ticket] { run_and_notify(ticket); });
+        }
         return true;
     }
 
     ret_type await_resume() noexcept
     {
-        if (_thread.joinable())
+        // Only the fallback path spawns a per-call thread; pool tasks are
+        // synchronized by the pipe write already consumed to resume us.
+        // Skip join when _used_pool is set (nothing to join) and when
+        // register_coro_waiting_extern rejected us (thread never started --
+        // joinable() is false, but the guard is kept explicit).
+        if (!_used_pool && _thread.joinable())
             _thread.join();
         if constexpr (std::is_void_v<T>)
             return ret;
@@ -1651,11 +1848,37 @@ public:
     }
 
 private:
+    // Shared body for pool + std::thread paths. Catches every throw so the
+    // ticket write is unconditional -- a lost ticket would strand the coro
+    // in coros_waiting_for_extern_wakeup and hang run(). On throw, ret is
+    // overwritten with YYASIO_CHILD_EXCEPT; result stays default-constructed.
+    void run_and_notify(std::uint64_t ticket)
+    {
+        try {
+            if constexpr (std::is_void_v<T>)
+                _func();
+            else
+                result = _func();
+        } catch (const std::exception& e) {
+            std::cerr << "yyasio run_in_thread worker threw std::exception: "
+                      << e.what() << "\n";
+            ret = YYASIO_CHILD_EXCEPT;
+        } catch (...) {
+            std::cerr << "yyasio run_in_thread worker threw unknown exception\n";
+            ret = YYASIO_CHILD_EXCEPT;
+        }
+        // Last access to `this`/members. After this write returns the worker
+        // forgets the awaiter entirely, so the coroutine frame can be safely
+        // torn down once the ring thread resumes us.
+        _scheduler->wakeup_coro_by_ticket(ticket);
+    }
+
     Scheduler* _scheduler;
     result_type result {};
-    int ret = 0;
+    ErrorCode ret = YYASIO_OK;
     std::thread _thread {};
     std::function<T()> _func;
+    bool _used_pool = false;
 };
 
 template <typename T>

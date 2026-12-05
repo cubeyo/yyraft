@@ -126,19 +126,19 @@ std::string shell_quote(const std::string& arg)
 }
 
 // run one command through the shell on a worker thread, and report whether it exited 0.
-// start_error is the thread handoff (nonzero means the work never ran, e.g. the scheduler is
-// stopping), status is what std::system returned, which is a wait status rather than an exit
-// code, hence the WIFEXITED/WEXITSTATUS pair.
+// start_error is the thread hand-off, a yyasio::ErrorCode: anything but YYASIO_OK means the work
+// never ran (e.g. the scheduler is stopping), and it is not an errno. status is what std::system
+// returned, which is a wait status rather than an exit code, hence the WIFEXITED/WEXITSTATUS pair.
 yyasio::Task<bool> run_command(yyasio::Scheduler* scheduler, const std::string& command)
 {
     auto [start_error, status] = co_await yyasio::run_in_thread<int>(
         scheduler, [&command]() -> int { return std::system(command.c_str()); });
-    if (start_error != 0)
+    if (start_error != yyasio::YYASIO_OK)
     {
         LOG_ERROR(sLogger)
             ("Event", "CompressDidNotRun")
             ("Command", command)
-            ("Ec", start_error);
+            ("ThreadError", tool::yyasio_error_name(start_error));
         co_return false;
     }
     co_return WIFEXITED(status) && WEXITSTATUS(status) == 0;
@@ -155,12 +155,12 @@ yyasio::Task<bool> remove_path(yyasio::Scheduler* scheduler, const std::string& 
             std::filesystem::remove_all(path, ec);
             return ec.value();
         });
-    if (start_error != 0)
+    if (start_error != yyasio::YYASIO_OK)
     {
         LOG_ERROR(sLogger)
             ("Event", "RemoveDidNotRun")
             ("Path", path)
-            ("Ec", start_error);
+            ("ThreadError", tool::yyasio_error_name(start_error));
         co_return false;
     }
     co_return error_code == 0;
@@ -198,12 +198,12 @@ yyasio::Task<CompressProbe> probe_item(yyasio::Scheduler* scheduler, const std::
                 + (std::filesystem::exists(tar_gz, ec) ? 1 : 0);
         });
     CompressProbe probe;
-    if (start_error != 0)
+    if (start_error != yyasio::YYASIO_OK)
     {
         LOG_ERROR(sLogger)
             ("Event", "ProbeDidNotRun")
             ("Path", source)
-            ("Ec", start_error);
+            ("ThreadError", tool::yyasio_error_name(start_error));
         co_return probe;            // kind PathGone: the item is left alone, scan_loop requeues it
     }
     probe.kind = static_cast<PathKind>(packed / 4);
@@ -223,12 +223,12 @@ yyasio::Task<bool> create_dirs(yyasio::Scheduler* scheduler, const std::string& 
             std::filesystem::create_directories(dir, ec);
             return ec.value();
         });
-    if (start_error != 0 || error_code != 0)
+    if (start_error != yyasio::YYASIO_OK || error_code != 0)
     {
         LOG_ERROR(sLogger)
             ("Event", "CreateRecycleDirFailed")
             ("Dir", dir)
-            ("StartError", start_error)
+            ("ThreadError", tool::yyasio_error_name(start_error))
             ("Ec", error_code);
         co_return false;
     }

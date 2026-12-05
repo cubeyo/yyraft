@@ -274,6 +274,8 @@ public:
             _init_error = _sched->init(64);
             if (_init_error == yyasio::YYASIO_OK)
             {
+                // run_in_thread's worker pool, built on the ring thread before any coroutine starts
+                _sched->create_thread_pool(5);
                 auto task = (*fn_keep)(_sched.get());
                 task.detach();
             }
@@ -447,7 +449,8 @@ Task<std::vector<std::string>> open_fds_under(Scheduler* s, const std::string& p
             std::sort(out.begin(), out.end());
             return out;
         });
-    BOOST_CHECK_MESSAGE(start_error == 0, "fd listing did not run: " << start_error);
+    BOOST_CHECK_MESSAGE(start_error == yyasio::YYASIO_OK,
+        "fd listing did not run: " << static_cast<int>(start_error));
     co_return names;
 }
 

@@ -300,7 +300,11 @@ public:
         _thread = std::thread([this, fn_keep, finished] {
             _init_error = _scheduler.init(64);
             if (_init_error == yyasio::YYASIO_OK)
+            {
+                // run_in_thread's worker pool, on the ring thread before any coroutine starts
+                _scheduler.create_thread_pool(5);
                 (*fn_keep)(&_scheduler).detach();
+            }
             if (_init_error == yyasio::YYASIO_OK)
                 _scheduler.run();
             finished->set_value();
@@ -762,6 +766,8 @@ public:
                     std::runtime_error("yyasio::Scheduler::init failed")));
                 return;
             }
+            // run_in_thread's worker pool, on the thread that will run this node's ring
+            context->_scheduler.create_thread_pool(5);
 
             context->_node = std::make_unique<raft::Node>(
                 &context->_scheduler,

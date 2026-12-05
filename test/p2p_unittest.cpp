@@ -639,6 +639,8 @@ private:
             _loop_exited.store(true);
             return;
         }
+        // run_in_thread's worker pool, on the thread that runs this node's ring
+        _scheduler->create_thread_pool(5);
         _node->run();
         _http_server->run();
         _scheduler->run();

@@ -53,25 +53,45 @@ yyasio::Task<bool> State::apply(const message::Transaction& tx, yyasio::Schedule
     // scheduler's own; it lands the operations in order, so the file a node writes matches the raft
     // commit order. the lambda only captures pointers (this and pending), which is the shape the
     // framework's run_in_thread handles safely.
+    bool landed = true;
     if (!pending.empty())
     {
-        co_await yyasio::run_in_thread<bool>(
+        auto [thread_ret, worker_answer] = co_await yyasio::run_in_thread<bool>(
             scheduler, [this, &pending]() {
                 for (const auto& entry : pending)
                     _user_node->apply(*std::get<2>(entry));
                 return true;
             });
-        // record the nonces only after the operations have landed
-        for (const auto& entry : pending)
+        // anything other than YYASIO_OK means the hand-off itself failed and the worker never ran,
+        // in which case the bool beside it is a default value rather than an answer: the
+        // operations did not land, so their nonces stay unclaimed and the caller is told the
+        // transaction did not apply. what a node should do about that verdict is still open, so
+        // the index keeps the progression it had, rather than tripping the next apply's
+        // tx.index == _index + 1 guard on a record this one did not settle
+        if (thread_ret != yyasio::YYASIO_OK || !worker_answer)
         {
-            _pending_nonces.insert(std::get<0>(entry));
-            _nonces[std::get<1>(entry)].insert(std::get<0>(entry));
+            landed = false;
+            LOG_ERROR(sLogger)
+                ("Event", "ApplyUserOpsFailed")
+                ("Tx", tx.index)
+                ("Ops", pending.size())
+                ("ThreadError", tool::yyasio_error_name(thread_ret))
+                ("Answer", worker_answer);
+        }
+        else
+        {
+            // record the nonces only after the operations have landed
+            for (const auto& entry : pending)
+            {
+                _pending_nonces.insert(std::get<0>(entry));
+                _nonces[std::get<1>(entry)].insert(std::get<0>(entry));
+            }
         }
     }
 
     remove_expired_nonce(_index);
     _index = tx.index;
-    co_return true;
+    co_return landed;
 }
 
 void State::apply_raft_op(const message::RaftOp& op)

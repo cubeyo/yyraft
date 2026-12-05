@@ -313,6 +313,9 @@ int main(int argc, char* argv[])
         std::cerr << "Scheduler init failed: " << static_cast<int>(err) << "\n";
         return 1;
     }
+    // run_in_thread hands its work to this pool rather than spawning a thread per call. it is
+    // created here because the scheduler wants it built on the thread that will run the ring
+    scheduler.create_thread_pool(5);
 
     DummyUserNode dummy_user_node;
     yyraft::raft::Node raft_node(&scheduler, &dummy_user_node, &secret_key.value(), config);
