@@ -991,7 +991,10 @@ yyasio::Task<Node::SubmitOpResult> Node::submit_op(message::Transaction::op_type
         co_return {ErrCode::Busy};
     }
 
-    SubmitOpQueuedEvent event;
+    // the event lives on this frame and the waiter is resumed from the scheduler's wakeup
+    // queue, so the frame has to outlive the set() that hands it over: it does, because nothing
+    // between here and co_await frees it
+    SubmitOpQueuedEvent event{_scheduler};
     auto item = std::make_unique<SubmitItem>(std::move(op), &event);
     _submit_queue.push_back(std::move(item));
     trigger_process_transaction();

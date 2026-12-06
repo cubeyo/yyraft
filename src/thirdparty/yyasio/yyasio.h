@@ -17,7 +17,7 @@
 #include <queue>
 #include <memory>
 #include <set>
-#include <optional>
+#include <deque>
 #include <unistd.h>
 #include <sys/poll.h>
 #include <sys/socket.h>
@@ -282,174 +282,6 @@ enum ErrorCode
     YYASIO_SUBMIT_ERROR,
     YYASIO_SCHEDULER_STOPPED,
     YYASIO_CHILD_EXCEPT
-};
-
-// One coroutine can co_await on this Event
-// and another coroutine can set it to wakeup the first coroutine
-template <typename T>
-class Event
-{
-public:
-    struct Awaiter
-    {
-        Awaiter(Event* event): _event(event) {}
-        bool await_ready() const noexcept {
-            // if has pending value, return true to skip suspend coroutine
-            // else, return false to suspend coroutine
-            return _event->_pending;
-        }
-        bool await_suspend(std::coroutine_handle<> handle) noexcept {
-            assert (!_event->_coro);
-            _event->_coro = handle;
-            return true;
-        }
-        T await_resume() const
-        {
-            _event->_coro = nullptr;
-            _event->_pending = false;
-            return std::move(_event->_value);
-        }
-        Event* _event;
-    };
-
-    // CAUTION: only allow one coroutine waiting on this event
-    Awaiter wait() { return Awaiter(this); }
-
-    // CAUTION: if set() is called multiple times before the coroutine is resumed,
-    // the last value will be returned and previous set values will be discarded.
-    // CONTRACT: resume() is inline, so the waiting coroutine runs on the caller's
-    // stack: it re-enters await_resume(), its locals and its frame are touched here,
-    // and it keeps executing until its next suspension. Calling set() from another
-    // thread therefore moves that whole coroutine into this thread -- it would reach
-    // Scheduler::schedule()/abandon() (they assert ring affinity) and it would race
-    // every non-thread-safe object it uses. set() returns only after the waiter has
-    // run, which callers and tests rely on; handing the resume off to the loop thread
-    // to make this cross-thread safe would break that synchronously-observed order.
-    void set(T value)
-    {
-        _value = std::move(value);
-        if (_coro)
-        {
-            _coro.resume();
-        }
-        else
-        {
-            _pending = true;
-        }
-    }
-
-    Event() = default;
-    Event(const Event& other) = delete;
-    Event& operator=(const Event&) = delete;
-    Event(Event&& other) = delete;
-    Event& operator=(Event&& other) = delete;
-private:
-    std::coroutine_handle<> _coro {};
-    T _value {};
-    bool _pending = false;
-};
-
-struct Mutex
-{
-    struct Awaiter
-    {
-        Awaiter(Mutex* mtx): _mtx(mtx) {}
-        // Fast path: grab the lock here and now, co_await returns without suspending.
-        // Otherwise leave _locked == true and fall through to await_suspend.
-        bool await_ready() noexcept {
-            if (!_mtx->_locked)
-            {
-                _mtx->_locked = true;
-                return true;
-            }
-            return false;
-        }
-        bool await_suspend(std::coroutine_handle<> handle) noexcept {
-            _mtx->_waiters.push(handle);
-            return true;
-        }
-        void await_resume() const noexcept { }
-        Mutex* _mtx;
-    };
-
-    struct LockGuard
-    {
-        LockGuard(Mutex& mtx): _mtx(mtx) {}
-        LockGuard(const LockGuard&) = delete;
-        LockGuard& operator=(const LockGuard&) = delete;
-        LockGuard(LockGuard&&) = delete;
-        LockGuard& operator=(LockGuard&&) = delete;
-        ~LockGuard() { _mtx.unlock(); }
-    private:
-        Mutex& _mtx;
-    };
-
-    struct AwaiterWithGuard
-    {
-        AwaiterWithGuard(Mutex* mtx): _mtx(mtx) {}
-        bool await_ready() noexcept
-        {
-            if (!_mtx->_locked)
-            {
-                _mtx->_locked = true;
-                return true;
-            }
-            return false;
-        }
-        bool await_suspend(std::coroutine_handle<> handle) noexcept {
-            _mtx->_waiters.push(handle);
-            return true;
-        }
-        LockGuard await_resume() const noexcept
-        {
-            return {*_mtx};
-        }
-        Mutex* _mtx;
-    };
-
-    Mutex() = default;
-
-    Mutex(const Mutex& other) = delete;
-    Mutex& operator=(const Mutex&) = delete;
-    Mutex(Mutex&& other) = delete;
-    Mutex& operator=(Mutex&& other) = delete;
-
-    AwaiterWithGuard lock_guard() { return AwaiterWithGuard(this); }
-    Awaiter lock() { return Awaiter(this); }
-
-    // CONTRACT: like Event::set(), unlock() resumes the next waiter inline, so that
-    // coroutine takes over the rest of this thread's stack (and of this call's stack
-    // frames) until it suspends again -- stay on the thread that locks.
-    void unlock()
-    {
-        if (_waiters.empty())
-        {
-            _locked = false;
-            return;
-        }
-        // Keep _locked == true: ownership is transferred to the woken waiter,
-        // its await_resume() completes without touching the flag.
-        auto next = _waiters.front();
-        _waiters.pop();
-        next.resume();
-    }
-
-    bool try_lock() noexcept
-    {
-        if (_locked)
-        {
-            return false;
-        }
-        _locked = true;
-        return true;
-    }
-
-    // Number of coroutines currently suspended in lock()
-    size_t waiter_count() const { return _waiters.size(); }
-
-private:
-    bool _locked = false;
-    std::queue<std::coroutine_handle<>> _waiters;
 };
 
 namespace detail
@@ -868,7 +700,7 @@ public:
         return status == Running || status == Initialized;
     }
 
-    int schedule(std::coroutine_handle<> coro, PrepSqeClosure prep_seq_fn, int* presult, std::uint64_t* index = nullptr)
+    int schedule_io(std::coroutine_handle<> coro, PrepSqeClosure prep_seq_fn, int* presult, std::uint64_t* index = nullptr)
     {
         assert(is_on_ring_thread() && "Scheduler::schedule() must run on the init()/run() thread");
         if (!is_accepting_io()) [[unlikely]]
@@ -883,6 +715,12 @@ public:
             *index = cancel_index;
         return 0;
     }
+    
+    void schedule(std::coroutine_handle<> coro)
+    {
+        assert(is_on_ring_thread() && "Scheduler::schedule() must run on the init()/run() thread");
+        add_coro_to_wakeup_queue(coro);
+    }
 
     // Calling abandon means the caller does not care about the io result and will 
     // take responsibility for resuming the coroutine. Thus, the scheduler will ignore
@@ -890,14 +728,17 @@ public:
     // by inflight io.
     // abandon must be called inside some coroutine
     // (from hardware thread which calls scheduler.run())
-    void abandon(uint64_t index)
+    // return true if the io is pending or inflight,
+    // if the io has been returned by kernel, and the coroutine has been pushed to wakeup queue, return false
+    // on false returned, the caller should NOT resume the coroutine anymore
+    bool abandon(uint64_t index)
     {
         assert(is_on_ring_thread() && "Scheduler::abandon() must run on the init()/run() thread");
         bool io_is_pending = !pending_queue.empty() && index >= pending_queue.front().index && index <= pending_queue.back().index;
         bool io_is_inflight = inflight_map.contains(index);
         if (!io_is_pending && !io_is_inflight)
         {
-            return;
+            return false;
         }
 
         if (io_is_inflight)
@@ -913,6 +754,7 @@ public:
         }
 
         abandoned.insert(index);
+        return true;
     }
 
     // stop can be called from external thread
@@ -941,12 +783,14 @@ public:
             if (status != Running && 
                 pending_queue.empty() && 
                 inflight_map.empty() &&
-                coros_waiting_for_extern_wakeup.empty()) [[unlikely]]
+                coros_waiting_for_extern_wakeup.empty() &&
+                wakeup_coros.empty()) [[unlikely]]
                 break;
         }
 
         do_recycle();
     }
+
 
     void do_stop()
     {
@@ -1110,6 +954,12 @@ private:
             }
             handle_cqe(cqe);
         }
+        
+        std::coroutine_handle<> wakeuped;
+        while ((wakeuped = peek_coro_from_wakeup_queue()) != nullptr)
+        {
+            wakeuped.resume();
+        }
 
         return true;
     }
@@ -1149,7 +999,7 @@ private:
         }
         auto coro = iter->second;
         coros_waiting_for_extern_wakeup.erase(iter);
-        coro.resume();
+        add_coro_to_wakeup_queue(coro);
     }
 
     void on_inflight_io_returned(uint64_t index, int res)
@@ -1186,7 +1036,7 @@ private:
             *res_addr = res;
         }
 
-        handle.resume();
+        add_coro_to_wakeup_queue(handle);
     }
 
     void batch_prepare_sqe()
@@ -1262,6 +1112,20 @@ private:
         return owner == std::thread::id {} || owner == std::this_thread::get_id();
     }
 
+    void add_coro_to_wakeup_queue(std::coroutine_handle<> coro)
+    {
+        wakeup_coros.push_back(coro);
+    }
+
+    std::coroutine_handle<> peek_coro_from_wakeup_queue()
+    {
+        if (wakeup_coros.empty())
+            return nullptr;
+        auto coro = wakeup_coros.front();
+        wakeup_coros.pop_front();
+        return coro;
+    }
+
     void on_control_pipe_received()
     {
         uint64_t buf[32];
@@ -1331,6 +1195,11 @@ private:
     void do_recycle()
     {
         assert (is_on_ring_thread() && "Scheduler::do_recycle() must run on the init()/run() thread");
+        
+        std::coroutine_handle<> coro;
+        while ((coro = peek_coro_from_wakeup_queue()) != nullptr)
+            coro.resume();
+
         // run() only drops here when coros_waiting_for_extern_wakeup is empty,
         // which implies every pool task has already finished _func() and
         // written its ticket. stop() has nothing left to drain; it just wakes
@@ -1341,6 +1210,7 @@ private:
             _thread_pool->stop();
             _thread_pool.reset();
         }
+
         io_uring_queue_exit(&ring);
         close(control_pipe[0]);
         close(control_pipe[1]);
@@ -1381,6 +1251,7 @@ private:
     int control_pipe[2] {-1, -1};
     bool control_pipe_armed = false;
 
+    std::deque<std::coroutine_handle<>> wakeup_coros;
 
     // Any in-band coroutine can register itself to wait for external signals.
     // After calling register_coro_waiting_extern, the caller will get a ticket
@@ -1424,6 +1295,186 @@ private:
     uint64_t tot_pending_queue_sample_count = 0;
 };
 
+struct Mutex
+{
+    struct Awaiter
+    {
+        Awaiter(Mutex* mtx): _mtx(mtx) {}
+        // Fast path: grab the lock here and now, co_await returns without suspending.
+        // Otherwise leave _locked == true and fall through to await_suspend.
+        bool await_ready() noexcept {
+            if (!_mtx->_locked)
+            {
+                _mtx->_locked = true;
+                return true;
+            }
+            return false;
+        }
+        bool await_suspend(std::coroutine_handle<> handle) noexcept {
+            _mtx->_waiters.push(handle);
+            return true;
+        }
+        void await_resume() const noexcept { }
+        Mutex* _mtx;
+    };
+
+    struct LockGuard
+    {
+        LockGuard(Mutex& mtx): _mtx(mtx) {}
+        LockGuard(const LockGuard&) = delete;
+        LockGuard& operator=(const LockGuard&) = delete;
+        LockGuard(LockGuard&&) = delete;
+        LockGuard& operator=(LockGuard&&) = delete;
+        ~LockGuard() { _mtx.unlock(); }
+    private:
+        Mutex& _mtx;
+    };
+
+    struct AwaiterWithGuard
+    {
+        AwaiterWithGuard(Mutex* mtx): _mtx(mtx) {}
+        bool await_ready() noexcept
+        {
+            if (!_mtx->_locked)
+            {
+                _mtx->_locked = true;
+                return true;
+            }
+            return false;
+        }
+        bool await_suspend(std::coroutine_handle<> handle) noexcept {
+            _mtx->_waiters.push(handle);
+            return true;
+        }
+        LockGuard await_resume() const noexcept
+        {
+            return {*_mtx};
+        }
+        Mutex* _mtx;
+    };
+
+    explicit Mutex(Scheduler* scheduler)
+        : _scheduler(scheduler) {}
+
+    Mutex(const Mutex& other) = delete;
+    Mutex& operator=(const Mutex&) = delete;
+    Mutex(Mutex&& other) = delete;
+    Mutex& operator=(Mutex&& other) = delete;
+
+    AwaiterWithGuard lock_guard() { return AwaiterWithGuard(this); }
+    Awaiter lock() { return Awaiter(this); }
+
+    // CONTRACT: like Event::set(), unlock() only enqueues the next waiter and returns;
+    // that coroutine takes ownership on the scheduler's loop thread later, not on this
+    // stack. Call it on the thread that runs the scheduler.
+    void unlock()
+    {
+        if (_waiters.empty())
+        {
+            _locked = false;
+            return;
+        }
+        // Keep _locked == true: ownership is transferred to the woken waiter,
+        // its await_resume() completes without touching the flag.
+        auto next = _waiters.front();
+        _waiters.pop();
+        _scheduler->schedule(next);
+    }
+
+    bool try_lock() noexcept
+    {
+        if (_locked)
+        {
+            return false;
+        }
+        _locked = true;
+        return true;
+    }
+
+    // Number of coroutines currently suspended in lock()
+    size_t waiter_count() const { return _waiters.size(); }
+
+private:
+    bool _locked = false;
+    Scheduler* _scheduler = nullptr;
+    std::queue<std::coroutine_handle<>> _waiters;
+};
+
+// One coroutine can co_await on this Event
+// and another coroutine can set it to wakeup the first coroutine
+template <typename T>
+class Event
+{
+public:
+    struct Awaiter
+    {
+        Awaiter(Event* event): _event(event) {}
+        // Always suspend: a pending value is handed over through Scheduler::schedule()
+        // in await_suspend, so every wait takes the same queue-based path and the
+        // waiter is never resumed on the setter's stack.
+        // NOTE: await_ready() has no implicit default for a custom awaiter, so this
+        // cannot be dropped -- it must return false explicitly.
+        bool await_ready() const noexcept { return false; }
+        bool await_suspend(std::coroutine_handle<> handle) noexcept {
+            assert (!_event->_coro);
+            if (_event->_pending)
+            {
+                _event->_scheduler->schedule(handle);
+                _event->_pending = false;
+            }
+            else
+            {
+                _event->_coro = handle;
+            }
+            return true;
+        }
+        T await_resume() const
+        {
+            return std::move(_event->_value);
+        }
+        Event* _event;
+    };
+
+    // CAUTION: only allow one coroutine waiting on this event
+    Awaiter wait() { return Awaiter(this); }
+
+    // CAUTION: if set() is called multiple times before the coroutine is resumed,
+    // the last value will be returned and previous set values will be discarded.
+    // CONTRACT: set() only hands the waiter to the scheduler's wakeup queue. The
+    // coroutine is resumed by Scheduler::run_once() after the current batch of CQEs has
+    // been handled, so set() returns before the waiter runs: nothing the waiter updates
+    // is observable when set() comes back. It must be called on the thread that runs the
+    // scheduler -- the queue is a plain container with no lock, and a loop blocked in
+    // submit_and_wait() would never wake up for it. Resuming on the loop thread instead
+    // of on the caller's stack is what keeps the waiter's Scheduler::schedule()/
+    // abandon() calls (ring affinity) and every non-thread-safe object it touches on
+    // the right thread.
+    void set(T value)
+    {
+        _value = std::move(value);
+        if (_coro)
+        {
+            _scheduler->schedule(_coro);
+            _coro = nullptr;
+            _pending = false;
+        }
+        else
+        {
+            _pending = true;
+        }
+    }
+
+    explicit Event(Scheduler* scheduler): _scheduler(scheduler) {}
+    Event(const Event& other) = delete;
+    Event& operator=(const Event&) = delete;
+    Event(Event&& other) = delete;
+    Event& operator=(Event&& other) = delete;
+private:
+    Scheduler* _scheduler = nullptr;
+    std::coroutine_handle<> _coro {};
+    T _value {};
+    bool _pending = false;
+};
 
 // CAUTION: Users of TimeoutEvent should check the result
 // of wait_until: int ret = co_await event.wait_until(...)
@@ -1440,27 +1491,33 @@ public:
             _scheduler(scheduler), _time_spec(time_spec), _event(event) {}
 
         bool await_ready() const noexcept {
-            // if has pending value, return true to skip suspend coroutine
-            // else, return false to suspend coroutine
-            return _event->_pending;
+            // Always suspend: a pending set() is handed over through Scheduler::schedule()
+            // in await_suspend, so every wait takes the same queue-based path and the
+            // waiter is never resumed on the setter's stack.
+            return false;
         }
 
         bool await_suspend(std::coroutine_handle<> coro) noexcept {
             assert (!_event->_coro);
-            _event->_coro = coro;
-            PrepSqeClosure prepare_sqe_cb = [ts = _time_spec](io_uring_sqe* sqe) -> void {
-                io_uring_prep_timeout(sqe, ts, 0, 0);
-            };
-            assert (_event->_cancel_index == std::numeric_limits<uint64_t>::max());
-            int ret = _scheduler->schedule(coro, prepare_sqe_cb, nullptr, &_event->_cancel_index);
-    
-            // nagtive return means scheduler has not schedule anything
-            // we can not expect scheduler to wakeup this coroutine in future
-            // so just return false to continue coroutine
-            if (ret < 0) [[unlikely]]
+            if (_event->_pending)
             {
-                _result = ret;
-                return false;
+                _scheduler->schedule(coro);
+                _event->_pending = false;
+            }
+            else
+            {
+                _event->_coro = coro;
+                PrepSqeClosure prepare_sqe_cb = [ts = _time_spec](io_uring_sqe* sqe) -> void {
+                    io_uring_prep_timeout(sqe, ts, 0, 0);
+                };
+                assert (_event->_cancel_index == std::numeric_limits<uint64_t>::max());
+                int ret = _scheduler->schedule_io(coro, prepare_sqe_cb, nullptr, &_event->_cancel_index);
+                if (ret < 0)
+                {
+                    _result = ret;
+                    _event->_coro = nullptr;
+                    return false;
+                }
             }
             return true;
         }
@@ -1469,7 +1526,6 @@ public:
         {
             _event->_cancel_index = std::numeric_limits<uint64_t>::max();
             _event->_coro = nullptr;
-            _event->_pending = false;
             return _result;
         }
 
@@ -1495,15 +1551,22 @@ public:
         return {_scheduler, &_timespec, this};
     }
 
-    // CONTRACT: resumes the waiter inline, exactly like Event::set(), so this call
-    // must come from the thread running the scheduler -- abandon() below asserts it,
-    // and the timeout SQE it cancels belongs to the SINGLE_ISSUER ring.
+    // CONTRACT: like Event::set(), set() only enqueues the waiter, which is resumed by
+    // the scheduler's loop thread afterwards. It must come from the thread running the
+    // scheduler -- abandon() below asserts it, and the timeout SQE it cancels belongs to
+    // the SINGLE_ISSUER ring.
     void set()
     {
-        if (_coro)
+        std::coroutine_handle<> coro = nullptr;
+        std::swap(_coro, coro);
+        if (coro)
         {
-            _scheduler->abandon(_cancel_index);
-            _coro.resume();
+            if (_scheduler->abandon(_cancel_index))
+            {
+                // if abandon fails, the coroutine is wakedup by kernel timeout
+                // and scheduled to wakeup queue, need not schedule it anymore
+                _scheduler->schedule(coro);
+            }
         }
         else
         {
@@ -1548,7 +1611,7 @@ public:
     bool await_suspend(std::coroutine_handle<> coro) noexcept
     {
         _coro = coro;
-        int ret = scheduler->schedule(coro, _prepare_sqe_fn, &result);
+        int ret = scheduler->schedule_io(coro, _prepare_sqe_fn, &result);
         if (ret < 0)
         {
             result = ret;

@@ -196,8 +196,9 @@ private:
     bool enqueue(const std::string& module, const std::string& name, bool wake_worker);
 
     // TimeoutEvent takes one waiter, and the worker is the only one. Calling this while the
-    // worker is busy latches the signal (see TimeoutEvent::set), so the next round starts
-    // immediately instead of waiting out the interval.
+    // worker is busy latches the signal (see TimeoutEvent::set), so the next round starts once
+    // the loop has finished the current batch instead of waiting out the interval. set() does not
+    // run the worker on this stack: the resume comes from the scheduler's wakeup queue.
     void notify_compress_worker()
     {
         _compress_event.set();

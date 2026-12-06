@@ -1290,7 +1290,7 @@ BOOST_AUTO_TEST_CASE(test_concurrent_reads_partition_the_stream)
     RingRunner runner;
     runner.run([&](yyasio::Scheduler* s) -> yyasio::Task<void> {
         Ring buf(s, file.fd());
-        yyasio::Event<bool> both_done;
+        yyasio::Event<bool> both_done{s};
         int finished = 0;   // only ever touched on the ring thread
 
         auto worker = [&](std::string* sink, int* error, size_t want) -> yyasio::Task<void> {
@@ -1346,7 +1346,7 @@ BOOST_AUTO_TEST_CASE(test_concurrent_reads_stop_at_end_of_file)
     RingRunner runner;
     runner.run([&](yyasio::Scheduler* s) -> yyasio::Task<void> {
         Ring buf(s, file.fd());
-        yyasio::Event<bool> both_done;
+        yyasio::Event<bool> both_done{s};
         int finished = 0;
 
         // the sink is shared on purpose: whatever order the two serialized reads land in,

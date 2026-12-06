@@ -76,6 +76,7 @@ public:
         , _recv_buffer(scheduler, conn_fd)
         , _direction(direction)
         , _scheduler(scheduler)
+        , _send_loop_event(scheduler)
     {
         socklen_t len = sizeof(struct sockaddr_in);
         getpeername(_conn_fd, (struct sockaddr*)&_remote_addr, &len);

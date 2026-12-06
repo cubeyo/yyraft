@@ -109,6 +109,7 @@ public:
         : _scheduler(scheduler)
         , _back_fd(back_fd)
         , _back_offset(back_offset)
+        , _mutex(scheduler)
     {
         struct stat stat_buf;
         int ret = ::fstat(_back_fd, &stat_buf);
@@ -145,9 +146,11 @@ public:
     /// \brief read at most <length> bytes from the buffer into <buf>, returning how many came back,
     ///        which is <length> unless the source ended first
     /// Concurrent calls are serialized by _mutex, but everything still has to stay on the ring thread:
-    /// locking and unlocking both resume the next waiter inline (see yyasio::Mutex). <error>, when
-    /// given, says why a short read stopped: 0 at the end of the file or after a remote shutdown,
-    /// negative for an unrecoverable error, meaningless when <length> bytes came back.
+    /// yyasio::Mutex hands a released lock to the next waiter through the scheduler's wakeup queue,
+    /// so unlock() returns before that waiter runs and the waiter resumes on the loop thread at the end
+    /// of the current batch. <error>, when given, says why a short read stopped: 0 at the end of the
+    /// file or after a remote shutdown, negative for an unrecoverable error, meaningless when
+    /// <length> bytes came back.
     yyasio::Task<size_t> read(char* buf, size_t length, int* error)
     {
         auto _ = co_await _mutex.lock_guard();

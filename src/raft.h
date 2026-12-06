@@ -455,7 +455,12 @@ public:
     , _advertise_loop_event(scheduler)
     , _fetch_transaction_loop_event(scheduler)
     , _feed_loop_event(scheduler)
+    // the initializer list follows declaration order: _feed_segment_loop_event is declared
+    // before _apply_transaction_loop_event even though the apply loop is the busier of the two
+    , _feed_segment_loop_event(scheduler)
     , _apply_transaction_loop_event(scheduler)
+    , _process_transaction_loop_event(scheduler)
+    , _message_ready_doorbell(scheduler)
     {}
 
     // update peer status and return true if success
