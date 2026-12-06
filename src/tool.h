@@ -43,8 +43,26 @@ const T& random_choice(const std::vector<T>& vec) {
     return vec.at(dist(rng));
 }
 
+/// \brief the digest that identifies <tx>: sha256 over its packed form
+/// Every received transaction goes through here (the receive path checks the id it was
+/// advertised with against the bytes that arrived), so this used to be the largest single
+/// allocation source in the process: a fresh std::ostringstream per call, which owns the
+/// buffer it grows and then copies out. A transaction is bounded by MAX_TRANSACTION_SIZE,
+/// so it packs onto the stack and the digest is taken over a view of that.
 inline message::TransactionIdType get_tx_id(const message::Transaction& tx)
 {
+    char packed[message::MAX_TRANSACTION_SIZE];
+    message::BufferWriter sink(packed, sizeof(packed));
+    std::ostream out(&sink);
+    message::pack(out, tx);
+
+    if (out.good())
+        return encryption::sha256(std::string_view(packed, sink.size()));
+
+    // only a transaction past the size bound can get here, which the builder refuses to
+    // create and the unpacker refuses to read. the slow path stays as the answer rather
+    // than hashing a truncated prefix, so a tx that somehow exceeds the bound still gets
+    // the digest of what it really is
     std::ostringstream oss;
     message::pack(oss, tx);
     return encryption::sha256(oss.str());

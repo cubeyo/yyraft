@@ -146,6 +146,7 @@ bool Node::on_transaction_message_received(message::NodeId peer, const message::
 
     auto& status = iter->second;
     status->on_message_received();
+    ++_counters.tx_msgs_received;
 
     bool new_advertisement_received = false;
     bool new_tx_received = false;
@@ -155,13 +156,16 @@ bool Node::on_transaction_message_received(message::NodeId peer, const message::
         if (tx_with_sigs.transaction)
         {
             const auto& tx = *tx_with_sigs.transaction;
-            if (tx.index != tx_info.index || tool::get_tx_id(tx) != tx_info.tx_id)
+            // one digest per received transaction: it is both the check against what the
+            // sender advertised and the key the cache entry is created under
+            const auto arrived_id = tool::get_tx_id(tx);
+            if (tx.index != tx_info.index || arrived_id != tx_info.tx_id)
             {
                 LOG_ERROR(sLogger)
                     ("Event", "TransactionInfoMismatch")
                     ("Peer", tool::hexlify(peer))
                     ("TxIndex", tx.index)
-                    ("TxId", tool::hexlify(tool::get_tx_id(tx)))
+                    ("TxId", tool::hexlify(arrived_id))
                     ("ExpectedIndex", tx_info.index)
                     ("ExpectedId", tool::hexlify(tx_info.tx_id));
                 return false;
@@ -186,6 +190,7 @@ bool Node::on_transaction_message_received(message::NodeId peer, const message::
                 new_advertisement_received = true;
         }
         const auto& sigs = tx_with_sigs.signatures;
+        _counters.sigs_received += sigs.size();
         status->tx_sigs_they_feeded[tx_info].insert(sigs.begin(), sigs.end());
         bool tx_exists = false;
         auto add_cnt = _cache.add_signatures(tx_info, sigs, &tx_exists);
@@ -1119,9 +1124,10 @@ void Node::leader_build_transactions(std::uint64_t index)
         std::string packed = std::move(pack_stream).str();
         packed.resize(static_cast<std::size_t>(packed_end));
 
-        _cache.add(tx);
-        // the bytes above are exactly what pack(tx) writes, so the id comes straight off them
+        // the id handed to the waiting handlers comes off the bytes just packed, which is exactly
+        // what pack(tx) writes. the cache entry derives its own copy, and does the same work
         const auto tx_id = encryption::sha256(packed);
+        _cache.add(tx);
         for (std::size_t op_idx = 0; op_idx < events.size(); op_idx++)
         {
             events[op_idx]->set(OpInfo {index, tx_id, static_cast<std::uint32_t>(op_idx)});
@@ -1174,8 +1180,10 @@ yyasio::Task<size_t> Node::sign_pending_transactions(std::uint64_t index, bool i
                 break;
 
             to_persist.push_back(to_sign_item->tx);
+            // the item's id was computed when it entered the cache. re-deriving it here
+            // would pack and hash the transaction a third time on the leader
             to_sign_infos.push_back(message::TxInfo {to_sign_item->tx.index,
-                tool::get_tx_id(to_sign_item->tx)});
+                to_sign_item->tx_id});
             if (to_sign_item->has_raft_op())
             {
                 // a raft op owns its transaction: nothing follows it in the same run
@@ -1660,6 +1668,7 @@ yyasio::Task<void> Node::feed_loop()
     while (_is_running)
     {
         co_await _feed_loop_event.wait_until(std::chrono::seconds(3));
+        ++_counters.feed_rounds;
         co_await do_feed();
     }
 }
@@ -1875,6 +1884,22 @@ Node::MsgSetType Node::get_messages_to_send()
         if (msgs.empty())
             continue;
 
+        // counted at the hand-off rather than at the producers: add_tx_feed_message merges a
+        // payload into a message that is still waiting, so this is the number of writes the peer
+        // will actually see, and payloads per message is what says whether that merging happened
+        for (const auto& msg : msgs)
+        {
+            if (const auto* tx_msg = std::get_if<message::TransactionMessage>(&msg))
+            {
+                ++_counters.tx_msgs_sent;
+                _counters.tx_payloads_sent += tx_msg->transactions.size();
+            }
+            else if (std::holds_alternative<message::RaftMessage>(msg))
+            {
+                ++_counters.raft_msgs_sent;
+            }
+        }
+
         auto iter = _peer_status.find(peer);
         if (iter != _peer_status.end())
             iter->second->on_message_send();
@@ -1969,6 +1994,7 @@ void Node::dump_status(RaftStatus* status) const
     _unapplied_tx_manager.dump_status(&status->unapplied);
     _cache.dump_status(&status->cache);
     _state.dump_status(&status->state);
+    status->counters = _counters;
 }
 
 yyasio::Task<Result<void>> Node::get_transaction(std::uint64_t index, message::Transaction* tx)
@@ -2027,6 +2053,7 @@ std::vector<
 
             if (item->signatures.size() < _state.quorum())
             {
+                ++_counters.apply_skips;
                 LOG_DEBUG(sLogger)
                     ("Event", "AppliableBatchSkipped")
                     ("Reason", "NotEnoughSignatures")
@@ -2042,6 +2069,7 @@ std::vector<
             auto success = vote(item->signatures, &counted_signatures);
             if (!success)
             {
+                ++_counters.apply_skips;
                 LOG_DEBUG(sLogger)
                     ("Event", "AppliableBatchSkipped")
                     ("Reason", "NoVote")
@@ -2052,6 +2080,10 @@ std::vector<
                     ("ItemCount", items.size());
                 continue;
             }
+            // one commit per transaction that joins the batch heading to the segment journal.
+            // it is the denominator for every per-entry ratio the benchmark report derives
+            ++_counters.committed;
+
             ret.push_back(std::make_tuple(&item->tx, std::move(counted_signatures)));
             has_appliable = true;
             has_raft_op = has_raft_op || item->has_raft_op();
@@ -2163,6 +2195,7 @@ yyasio::Task<void> Node::apply_transaction_loop()
     while (_is_running)
     {
         co_await _apply_transaction_loop_event.wait_until(std::chrono::seconds(1));
+        ++_counters.apply_rounds;
         co_await do_apply_transaction();
     }
 }

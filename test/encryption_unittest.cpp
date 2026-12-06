@@ -669,5 +669,33 @@ BOOST_AUTO_TEST_CASE(test_a_claim_authenticates_nobody) {
     BOOST_CHECK_EQUAL(recovered_signer(digest, named), to_hex(their_pub));
 }
 
+// the claim path checks the prefix and stops there. parsing the point would cost a modular
+// square root on every received signature, and a name that is not a curve point is only ever
+// a NodeId nobody holds -- which this build cannot distinguish from a real one anyway. written
+// down so the loosening is a recorded decision rather than an oversight
+BOOST_AUTO_TEST_CASE(test_a_name_off_the_curve_is_still_read_back) {
+    const sha256_t digest = sha256("a key no secret derives from");
+
+    signature_t off_curve {};
+    off_curve[0] = 0x02;                      // a prefix the compressed form does use
+    for (size_t i = 1; i < PUBKEY_SIZE; ++i) {
+        off_curve[i] = uint8_t(0xff);         // an x coordinate past the field
+    }
+    for (size_t i = 0; i < digest.size(); ++i) {
+        off_curve[PUBKEY_SIZE + i] = digest[i];
+    }
+
+    pubkey_t named {};
+    std::memcpy(named.data(), off_curve.data(), PUBKEY_SIZE);
+    BOOST_REQUIRE(!pubkey_is_valid(named));    // so the acceptance below is about the parse
+
+    pubkey_t recovered {};
+    BOOST_CHECK(recover_pubkey(digest, off_curve, &recovered));
+    BOOST_CHECK_EQUAL(to_hex(recovered), to_hex(named));
+
+    // and the digest binding still holds: the same name on another message is refused
+    BOOST_CHECK(!recover_pubkey(sha256("some other message"), off_curve, &recovered));
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 #endif  // YYRAFT_SIGNATURE_NONE

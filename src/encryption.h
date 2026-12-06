@@ -174,7 +174,9 @@ inline void transform(uint32_t state[8], const uint8_t* block) {
 
 }  // namespace sha256_detail
 
-inline sha256_t sha256(const std::string& data) {
+// takes a view so a caller packing onto its own buffer can hash it without first
+// copying it into a string. std::string converts in, as does a literal.
+inline sha256_t sha256(std::string_view data) {
   uint32_t state[8] = {0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
                        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19};
 
@@ -389,7 +391,10 @@ inline signature_t sign_digest(const seckey_t& seckey, const sha256_t& digest) {
 
 // Read the claim back. Nothing authorizes it: as on the other build the caller still has to
 // accept the key it got, which for a transaction means checking that its pubkey_hash is a known
-// witness -- a check that can no longer tell a witness from someone who named one.
+// witness -- a check that can no longer tell a witness from someone who named one. The bytes are
+// only checked to be a plausible compressed point (a prefix the format uses), not parsed: this
+// build gives up authentication anyway, and paying a modular square root per received signature
+// to learn that a made-up key is made up would defeat the purpose of the switch.
 inline bool recover_pubkey(const sha256_t& digest, const signature_t& signature,
                            pubkey_t* pubkey) {
   if (pubkey == nullptr) {
@@ -397,9 +402,13 @@ inline bool recover_pubkey(const sha256_t& digest, const signature_t& signature,
   }
   pubkey_t claimed {};
   std::memcpy(claimed.data(), signature.data(), PUBKEY_SIZE);
-  // refuses the all zero form a failed sign_digest leaves behind, along with anything that is
-  // not a point at all: 0x00 is not a prefix the curve uses
-  if (!pubkey_is_valid(claimed)) {
+  // a prefix the compressed form does not use is refused, which also refuses the all
+  // zero form a failed sign_digest leaves behind. deliberately not pubkey_is_valid:
+  // parsing the point costs a modular square root (the single hottest secp256k1
+  // symbol in this build's profile), and a name that is not a curve point at all is
+  // only ever a wrong NodeId here. whoever signed these bytes could pick a key that
+  // no secret derives from even with the parse, so the check bought nothing
+  if (claimed[0] != 0x02 && claimed[0] != 0x03) {
     return false;
   }
   // the claim has to name the message it is arriving on

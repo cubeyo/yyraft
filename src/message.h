@@ -399,6 +399,39 @@ constexpr std::size_t MESSAGE_HEADER_SIZE =
     sizeof(std::uint32_t);    // body_size
 constexpr std::size_t SIGNATURE_SIZE = sizeof(encryption::signature_t);
 constexpr std::size_t MAX_TRANSACTION_SIZE = 16 * 1024;
+
+/// \brief a streambuf that appends into a fixed buffer owned by the caller
+/// Everything in this header packs through std::ostream, and the stock stringbuf
+/// owns the buffer it grows: getting at the bytes either copies them out
+/// (str() const&) or takes the allocation away from the stream (std::move(str) &&),
+/// so neither lets a hot caller keep its buffer between calls. This sink lets a
+/// caller pack onto its own storage and hash a view over it. Appending only: a
+/// write that does not fit is refused and sets badbit on the stream, which the
+/// caller has to check before trusting size().
+class BufferWriter final : public std::streambuf
+{
+public:
+    BufferWriter(char* data, std::size_t capacity)
+    {
+        setp(data, data + capacity);
+    }
+
+    /// \brief how many bytes landed in the buffer, valid whatever the stream's state
+    std::size_t size() const noexcept
+    {
+        return static_cast<std::size_t>(pptr() - pbase());
+    }
+
+protected:
+    // the put area is the whole buffer, so being asked for room means it is full.
+    // returning eof is what makes the ostream fail instead of running past the end.
+    int overflow(int c) override
+    {
+        if (traits_type::eq_int_type(c, traits_type::eof()))
+            return 0;
+        return traits_type::eof();
+    }
+};
 /**
  * Message layout
 +---------------------------+

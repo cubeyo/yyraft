@@ -141,6 +141,36 @@ struct RaftStatus
     /// the compressed public key of this node
     std::string pubkey;
 
+    /// \brief what this node has done since it started, for benchmark runs
+    /// These exist so a measurement does not have to mine microseconds out of DEBUG logs, which is
+    /// both slow to read and a load of its own (logging was measured at ~60 lines per transaction).
+    /// A run reads them before and after, takes the difference and divides by the transactions that
+    /// committed in between, so a restarted node does not carry old runs into the numbers.
+    struct Counters
+    {
+        // gossip volume, counted where the messages change hands to p2p. Counting there rather than
+        // at the producers means a payload merged into a pending message is counted once, which is
+        // exactly the question the counters are for
+        std::uint64_t tx_msgs_sent = 0;
+        std::uint64_t tx_payloads_sent = 0;
+        std::uint64_t raft_msgs_sent = 0;
+        std::uint64_t tx_msgs_received = 0;
+        std::uint64_t sigs_received = 0;
+
+        // loop driving. tx_msgs_sent / feed_rounds is the coalescing ratio: one per round means a
+        // round had a single signature to pass on, which is the behaviour under study
+        std::uint64_t feed_rounds = 0;
+        std::uint64_t apply_rounds = 0;
+        // rounds that woke and found the next transaction not yet signed by a quorum
+        std::uint64_t apply_skips = 0;
+
+        // transactions this node committed. it is the denominator for every per-entry ratio the
+        // benchmark derives, so the ratios survive a node that has been running for days
+        std::uint64_t committed = 0;
+    };
+
+    Counters counters;
+
     /// \brief one leader heartbeat as a report
     /// The signature itself is not reported: what it says is which key signed it, and a 64 byte array
     /// is nothing to read in a response
@@ -635,15 +665,20 @@ private:
         if (iter == _msgs_to_send.end())
             return quota;
 
-        for (auto& msg: _msgs_to_send.at(peer))
+        // every pending TransactionMessage counts, not just the first one seen.
+        // add_tx_feed_message opens a new message when a batch is full, so several can be
+        // waiting; reading only the first overstated the quota and let a round feed past
+        // max_transactions_to_feed_per_batch per peer.
+        for (const auto& msg: iter->second)
         {
-            if (std::holds_alternative<message::TransactionMessage>(msg))
-            {
-                auto pending = std::get<message::TransactionMessage>(msg).transactions.size();
-                if (pending >= quota)
-                    return 0;
-                return quota - pending;
-            }
+            const auto* tx_msg = std::get_if<message::TransactionMessage>(&msg);
+            if (tx_msg == nullptr)
+                continue;
+
+            const auto pending = tx_msg->transactions.size();
+            if (pending >= quota)
+                return 0;
+            quota -= static_cast<decltype(quota)>(pending);
         }
         return quota;
     }
@@ -773,6 +808,9 @@ private:
     // prepared messages
     yyasio::Event<int> _message_ready_doorbell;
     MsgSetType _msgs_to_send;
+    // the work this node has done, reported verbatim by dump_status. plain counters, not atomics:
+    // every one of them is touched on the thread that runs the scheduler, and so is the read
+    RaftStatus::Counters _counters;
 
     // peer node id -> PeerStatus
     // PeerStatus maintains raft related status for one peer

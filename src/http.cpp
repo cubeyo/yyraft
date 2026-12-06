@@ -644,6 +644,20 @@ yyasio::Task<void> RaftStatusHandler::operator()(const nlohmann::json&, nlohmann
     data["cache"] = cache_to_json(status.cache);
     data["state"] = state_to_json(status.state);
 
+    // the benchmark counters, flat on purpose: a run reads them twice and subtracts, so the
+    // numbers that matter are the differences rather than these totals
+    nlohmann::json counters;
+    counters["tx_msgs_sent"] = status.counters.tx_msgs_sent;
+    counters["tx_payloads_sent"] = status.counters.tx_payloads_sent;
+    counters["raft_msgs_sent"] = status.counters.raft_msgs_sent;
+    counters["tx_msgs_received"] = status.counters.tx_msgs_received;
+    counters["sigs_received"] = status.counters.sigs_received;
+    counters["feed_rounds"] = status.counters.feed_rounds;
+    counters["apply_rounds"] = status.counters.apply_rounds;
+    counters["apply_skips"] = status.counters.apply_skips;
+    counters["committed"] = status.counters.committed;
+    data["counters"] = counters;
+
     response["data"] = data;
     co_return;
 }

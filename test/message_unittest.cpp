@@ -2020,3 +2020,67 @@ BOOST_AUTO_TEST_CASE(test_unknown_error_type_survives_the_roundtrip)
 }
 
 BOOST_AUTO_TEST_SUITE_END()
+
+// ============================================================================
+// BufferWriter: the sink tool::get_tx_id packs a transaction into
+// ============================================================================
+BOOST_AUTO_TEST_SUITE(BufferWriterTests)
+
+// the bytes must be exactly what packing into an ordinary stream produces, otherwise a
+// digest taken over the buffer would not be the id the rest of the system keys on
+BOOST_AUTO_TEST_CASE(test_buffer_writer_packs_the_same_bytes)
+{
+    UserOp user;
+    user.nonce = 0x12345678;
+    user.expire_index = 0x0102030405060708ull;
+    user.encoded = std::string(64, 'y');
+
+    Transaction tx;
+    tx.index = 0x1122334455667788ull;
+    tx.operations.push_back(user);
+    tx.operations.push_back(RaftOp {ElectLeader {yyraft::encryption::pubkey_t {0x33}}});
+
+    std::ostringstream oss;
+    pack(oss, tx);
+
+    char buf[64 * 1024];
+    BufferWriter sink(buf, sizeof(buf));
+    std::ostream out(&sink);
+    pack(out, tx);
+
+    BOOST_CHECK(out.good());
+    BOOST_CHECK_GT(sink.size(), 0u);
+    BOOST_CHECK_EQUAL(sink.size(), static_cast<std::size_t>(oss.tellp()));
+    BOOST_CHECK_EQUAL(std::string(buf, sink.size()), oss.str());
+
+    // and the packed form still round-trips, so nothing about the sink changed the format
+    std::istringstream in(oss.str());
+    Transaction back;
+    BOOST_CHECK(unpack(in, &back));
+    BOOST_CHECK_EQUAL(back.index, tx.index);
+    BOOST_CHECK_EQUAL(back.operations.size(), tx.operations.size());
+}
+
+// a buffer that is too small fails the stream rather than writing past its end. this is
+// what makes get_tx_id's fallback reachable instead of hashing a truncated prefix
+BOOST_AUTO_TEST_CASE(test_buffer_writer_refuses_to_grow_the_buffer)
+{
+    UserOp user;
+    user.nonce = 1;
+    user.expire_index = 2;
+    user.encoded = std::string(4096, 'z');
+
+    Transaction tx;
+    tx.index = 3;
+    tx.operations.push_back(user);
+
+    char buf[16];
+    BufferWriter sink(buf, sizeof(buf));
+    std::ostream out(&sink);
+    pack(out, tx);
+
+    BOOST_CHECK(!out.good());
+    BOOST_CHECK_LE(sink.size(), sizeof(buf));
+}
+
+BOOST_AUTO_TEST_SUITE_END()
