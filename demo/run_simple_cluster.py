@@ -18,6 +18,10 @@ node_id is 64 characters, so an absolute path easily runs over the limit. The ch
 directory and the script also connects with the root as cwd, so both sides resolve to the same file.
 
 Depends only on the standard library plus cryptography (deriving the compressed pubkey from the private key is what makes the NodeId computable).
+
+Menu 15 simulates a network partition between the running nodes. Each node is started inside its own cgroup and
+a small iptables chain (or an nftables table) blocks the forbidden node-to-node pairs by sender cgroup, so the
+policy only ever touches this cluster's traffic on 127.0.0.1.
 """
 
 import argparse
@@ -67,6 +71,20 @@ FLOOD_REQUEST_TIMEOUT_SECONDS = 30.0
 # straight to UserNode::apply(encoded), so only the byte count is stated here, never an encoding
 OP_CONTENT_BYTES = 20
 OP_ALPHABET = string.ascii_letters + string.digits
+
+# ---- simulated network partition -------------------------------------------
+# every node listens on 0.0.0.0 and reaches its peers at 127.0.0.1, so on loopback the sender cannot be
+# told apart by source address. each node is therefore started inside its own cgroup and the rules match
+# "this node's sockets -> those peers' ports": without that, a line (0-1-2) cannot be told from a full mesh
+CGROUP_ROOT = "/sys/fs/cgroup"
+TOPO_FULL = "full"
+TOPO_LINE = "line"
+TOPO_STAR = "star"
+TOPO_CUSTOM = "custom"
+# tcp-reset: the link dies on the spot and the peer redials. drop: silent blackhole, nothing dies until the heartbeat times out
+TOPO_MODE_REJECT = "reject"
+TOPO_MODE_DROP = "drop"
+SUDO_OK = None
 
 
 # ---------------------------------------------------------------------------
@@ -209,6 +227,120 @@ def random_op_content():
                    for b in secrets.token_bytes(OP_CONTENT_BYTES))
 
 
+def ensure_sudo():
+    """make sure a later sudo needs no password; returns whether it worked.
+
+    only nft/iptables/ss and moving a node into its cgroup want root, and sudo keeps a timestamp, so the
+    password (when the machine asks for one) is read once here and reused afterwards.
+    """
+    global SUDO_OK
+    if SUDO_OK:
+        return True
+    if subprocess.run(["sudo", "-n", "true"], capture_output=True).returncode == 0:
+        SUDO_OK = True
+        return True
+    print("拓扑控制需要 root 权限（nftables / ss / cgroup），请输入 sudo 密码:")
+    try:
+        subprocess.run(["sudo", "-v"])
+    except OSError as err:
+        print(f"sudo 不可用: {err}")
+        return False
+    SUDO_OK = subprocess.run(["sudo", "-n", "true"], capture_output=True).returncode == 0
+    if not SUDO_OK:
+        print("sudo 仍然拿不到权限，拓扑控制不可用")
+    return SUDO_OK
+
+
+def sudo_available():
+    """whether sudo already works without a password, i.e. a timestamp is live. never prompts."""
+    try:
+        return subprocess.run(["sudo", "-n", "true"], capture_output=True).returncode == 0
+    except OSError:
+        return False
+
+
+def sudo_run(argv, allow_fail=False):
+    """run argv as root; None means sudo itself was unavailable, otherwise the completed process."""
+    if not ensure_sudo():
+        return None
+    try:
+        result = subprocess.run(["sudo", "-n"] + list(argv), capture_output=True, text=True)
+    except OSError as err:
+        print(f"命令启动失败: {argv[0]}: {err}")
+        return None
+    if result.returncode != 0 and not allow_fail:
+        print(f"命令失败: {' '.join(argv)}: {(result.stderr or result.stdout).strip()}")
+    return result
+
+
+def topology_tag(root):
+    """a stable per-cluster tag, so the same cluster directory always gets the same table and cgroups."""
+    return hashlib.sha256(os.path.abspath(root).encode()).hexdigest()[:8]
+
+
+def normalize_pair(a, b):
+    return (a, b) if a < b else (b, a)
+
+
+def allowed_pairs(indexes, kind, hub=None, custom=None):
+    """the node pairs that may talk to each other, every pair normalised so that a < b."""
+    if kind == TOPO_FULL:
+        return {normalize_pair(a, b) for a in indexes for b in indexes if a < b}
+    if kind == TOPO_LINE:
+        ordered = sorted(indexes)
+        return {normalize_pair(a, b) for a, b in zip(ordered, ordered[1:])}
+    if kind == TOPO_STAR:
+        return {normalize_pair(hub, b) for b in indexes if b != hub}
+    return {normalize_pair(a, b) for a, b in (custom or []) if a != b}
+
+
+def cgroup_self_path():
+    """the cgroup v2 directory this process runs in, taken from /proc/self/cgroup."""
+    try:
+        with open("/proc/self/cgroup", "r", encoding="utf-8") as handle:
+            for line in handle:
+                fields = line.strip().split(":", 2)
+                if len(fields) == 3 and fields[0] == "0":
+                    return os.path.join(CGROUP_ROOT, fields[2].lstrip("/"))
+    except OSError:
+        return None
+    return None
+
+
+def pick_cgroup_parent():
+    """a cgroup directory this user may create children in.
+
+    our own cgroup comes first, but a login session sits in a root owned scope, so the usual answer is
+    the user service directory systemd hands to the session.
+    """
+    candidates = []
+    own = cgroup_self_path()
+    if own:
+        candidates.append(own)
+    candidates.append(os.path.join(CGROUP_ROOT, "user.slice", f"user-{os.getuid()}.slice",
+                                   f"user@{os.getuid()}.service"))
+    for candidate in candidates:
+        if os.path.isdir(candidate) and os.access(candidate, os.W_OK):
+            return candidate
+    return None
+
+
+def cgroup_wrap_command(procs_path, command):
+    """prefix command with a wrapper that moves itself into the cgroup and then execs the real command.
+
+    $$ survives exec, so the pid file, SIGTERM and process_alive keep working unchanged, and the move
+    happens before the process can create a single socket: there is no window in which the node's sockets
+    end up outside the cgroup the rules name. writing cgroup.procs needs access to the source cgroup as
+    well, which a session scope does not grant, hence the sudo fallback in the middle.
+    """
+    # both halves are quiet on failure: launch_node reports a node that did not make it into its cgroup, and a
+    # stray sudo complaint in node.log would only be noise
+    script = ('p="$1"; shift; '
+              'printf %s "$$" 2>/dev/null > "$p" || printf %s "$$" | sudo -n tee "$p" >/dev/null 2>&1; '
+              'exec "$@"')
+    return ["/bin/sh", "-c", script, "sh", procs_path] + list(command)
+
+
 class UnixHTTPConnection(http.client.HTTPConnection):
     """send an HTTP request over a unix socket."""
 
@@ -249,6 +381,8 @@ class Cluster:
         self.genesis_tool = genesis_tool  # absolute path, None when the tool is not found
         self.config_path = os.path.join(root, CONFIG_NAME)
         self.meta = None
+        # where the per-node cgroups hang; "" once we know they cannot be created here
+        self.cgroup_root = None
 
     # ---- metadata ---------------------------------------------------------
 
@@ -398,6 +532,14 @@ class Cluster:
             if other["index"] > node["index"]:
                 command += ["--initial-peer", f"127.0.0.1:{other['port']}"]
 
+        # the node has to be inside its own cgroup before it opens the first socket, see cgroup_wrap_command
+        procs_path = self.cgroup_procs(node["index"])
+        if procs_path:
+            command = cgroup_wrap_command(procs_path, command)
+            if not sudo_available():
+                print(f"提示: 现在没有有效的 sudo 授权，节点 [{node['index']}] 这次会留在登录 cgroup 里；"
+                      "拓扑规则只认节点自己的 cgroup，要用拓扑的话先 sudo -v 再重启该节点（菜单 11 → 6）")
+
         log_path = os.path.join(node_dir, LOG_NAME)
         log_handle = open(log_path, "ab")
         try:
@@ -413,6 +555,9 @@ class Cluster:
 
         with open(self.pid_path(node), "w", encoding="utf-8") as handle:
             handle.write(f"{process.pid}\n")
+
+        if procs_path:
+            self.warn_if_outside_cgroup(node)
 
         return process.pid
 
@@ -1258,7 +1403,9 @@ class Cluster:
         failures = {}
         step = max(1, total // 20)  # about 20 progress lines, so 1000 requests do not flood the screen
         ok_cnt = 0
-        started = time.time()
+        # monotonic: the wall clock can be pinned or stepped by the time sync in a VM, and a gap of zero
+        # used to be clamped to 1e-9, which turned a stalled clock into "150000000000 req/s"
+        started = time.monotonic()
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
             futures = [pool.submit(send_one, nonce_base + offset) for offset in range(total)]
@@ -1273,11 +1420,13 @@ class Cluster:
                     done = progress["done"]
                     ok_cnt = progress["ok"]
                 if done % step == 0 or done == total:
-                    elapsed = max(time.time() - started, 1e-9)
-                    print(f"  {done}/{total} 成功 {ok_cnt} 失败 {done - ok_cnt}"
-                          f"  {done / elapsed:.0f} req/s")
+                    elapsed = time.monotonic() - started
+                    # the rate is a running average, so it settles on the true throughput;
+                    # an empty sample (same tick) just skips the number instead of inventing one
+                    rate = f"{done / elapsed:.0f} req/s" if elapsed > 0 else "-"
+                    print(f"  {done}/{total} 成功 {ok_cnt} 失败 {done - ok_cnt}  {rate}")
 
-        elapsed = time.time() - started
+        elapsed = time.monotonic() - started
         # the nonces of failed requests are skipped as well: a timed-out request may already be queued, and reusing it would let the op be dropped silently
         self.meta["next_nonce"] = nonce_base + total
         self.save()
@@ -1313,6 +1462,10 @@ class Cluster:
         if not nodes:
             print("集群里没有节点")
             return
+
+        state, expected_links = self.current_allowed()
+        print(f"策略: {self.describe_topology(state)}"
+              f"（允许 {len(expected_links)} 对，断链方式 {state['mode']}）")
 
         index_of = {node["node_id"]: node["index"] for node in nodes}
         indexes = [node["index"] for node in nodes]
@@ -1449,6 +1602,589 @@ class Cluster:
                 print(f"警告: 图不连通，从 [{indexes[0]}] 出发到不了"
                       f" {sorted(set(indexes) - reached)}")
 
+        if state["kind"] != TOPO_FULL:
+            print()
+            self.report_links(expected_links)
+
+    # ---- simulated network partition ----------------------------------------
+
+    def topology_tag(self):
+        return topology_tag(self.root)
+
+    def topology_table(self):
+        """the nft table and the iptables chain share one name: per cluster, never shared with another one."""
+        return f"yyraft_topo_{self.topology_tag()}"
+
+    def cgroup_base(self):
+        if not self.cgroup_root:
+            return None
+        return os.path.join(self.cgroup_root, f"yyraft-{self.topology_tag()}")
+
+    def cgroup_dir(self, index):
+        base = self.cgroup_base()
+        return os.path.join(base, f"n{index}") if base else None
+
+    def cgroup_procs(self, index):
+        """the cgroup.procs the startup wrapper writes; None when the directory was never created."""
+        path = self.cgroup_dir(index)
+        if not path or not os.path.isdir(path):
+            return None
+        return os.path.join(path, "cgroup.procs")
+
+    def ensure_cgroups(self):
+        """create one cgroup per node before anything is launched into them."""
+        if self.cgroup_root is None:
+            parent = pick_cgroup_parent()
+            if not parent:
+                self.cgroup_root = ""
+                print("警告: 找不到可写的 cgroup 父目录，拓扑控制不可用")
+                return None
+            self.cgroup_root = parent
+        if not self.cgroup_root:
+            return None
+        for path in [self.cgroup_base()] + [self.cgroup_dir(node["index"]) for node in self.nodes()]:
+            if os.path.isdir(path):
+                continue
+            try:
+                os.makedirs(path, exist_ok=True)
+            except OSError as err:
+                print(f"警告: 创建 cgroup 失败 {path}: {err}，拓扑控制不可用")
+                self.cgroup_root = ""
+                return None
+        return self.cgroup_base()
+
+    def cgroup_id(self, index):
+        """what nft matches on: a cgroup's id is the inode number of its directory."""
+        path = self.cgroup_dir(index)
+        if not path:
+            return None
+        try:
+            return os.stat(path).st_ino
+        except OSError:
+            return None
+
+    def cgroup_rel_path(self, index):
+        """the form iptables' cgroup match wants: the path relative to the cgroup root."""
+        path = self.cgroup_dir(index)
+        if not path or not path.startswith(CGROUP_ROOT + "/"):
+            return None
+        return path[len(CGROUP_ROOT) + 1:]
+
+    def node_in_cgroup(self, node):
+        """whether the running process really sits in the cgroup the rules name."""
+        pid = self.read_pid(node)
+        if not pid:
+            return False
+        try:
+            with open(f"/proc/{pid}/cgroup", "r", encoding="utf-8") as handle:
+                content = handle.read()
+        except OSError:
+            return False
+        return f"/yyraft-{self.topology_tag()}/n{node['index']}" in content
+
+    def warn_if_outside_cgroup(self, node):
+        """the wrapper moves the node in before exec; a miss means no rule can ever match it."""
+        deadline = time.time() + 1.0
+        while time.time() < deadline:
+            if self.node_in_cgroup(node):
+                return
+            time.sleep(0.05)
+        print(f"警告: 节点 [{node['index']}] 没有进入自己的 cgroup，拓扑规则对它无效")
+
+    def node_by_index(self, index):
+        for node in self.nodes():
+            if node["index"] == index:
+                return node
+        return None
+
+    def migrate_node_into_cgroup(self, index):
+        """move an already running node into its cgroup; only root may do it, a session scope refuses."""
+        node = self.node_by_index(index)
+        procs_path = self.cgroup_procs(index)
+        pid = self.read_pid(node) if node else None
+        if not procs_path or not pid:
+            return False
+        result = sudo_run(["sh", "-c", f'printf %s {pid} > "{procs_path}"'], allow_fail=True)
+        if result is None or result.returncode != 0:
+            return False
+        return self.node_in_cgroup(node)
+
+    def topology_state(self):
+        """the persisted policy; anything unsupported or missing falls back to a full mesh."""
+        state = self.meta.get("topology") or {}
+        kind = state.get("kind") or TOPO_FULL
+        if kind not in (TOPO_FULL, TOPO_LINE, TOPO_STAR, TOPO_CUSTOM):
+            kind = TOPO_FULL
+        mode = state.get("mode") or TOPO_MODE_REJECT
+        if mode not in (TOPO_MODE_REJECT, TOPO_MODE_DROP):
+            mode = TOPO_MODE_REJECT
+        return {
+            "kind": kind,
+            "hub": int(state.get("hub") or 0),
+            "pairs": [list(pair) for pair in (state.get("pairs") or [])],
+            "mode": mode,
+            # which cgroup match the rules were installed with; the cleanup hint needs it, and it is
+            # not derivable from the policy alone: the backend is picked at apply time
+            "backend": state.get("backend") or None,
+        }
+
+    def describe_topology(self, state):
+        indexes = sorted(node["index"] for node in self.nodes())
+        if state["kind"] == TOPO_FULL:
+            return "全连接"
+        if state["kind"] == TOPO_LINE:
+            return "线性 " + "-".join(str(index) for index in indexes)
+        if state["kind"] == TOPO_STAR:
+            return f"单点瓶颈 hub=[{state['hub']}]"
+        pairs = ",".join(f"{a}-{b}" for a, b in state["pairs"]) or "-"
+        return f"自定义 {pairs}"
+
+    def current_allowed(self):
+        """(persisted state, the pairs it allows), so the menus and the reports agree."""
+        state = self.topology_state()
+        indexes = [node["index"] for node in self.nodes()]
+        hub = state["hub"] if state["hub"] in indexes else (indexes[0] if indexes else 0)
+        allowed = allowed_pairs(indexes, state["kind"], hub,
+                                [tuple(pair) for pair in state["pairs"]])
+        return state, allowed
+
+    def blocked_by_sender(self, allowed):
+        """{sender index: the peers it must not reach}. an allowed pair is allowed both ways."""
+        blocked = {}
+        indexes = [node["index"] for node in self.nodes()]
+        for sender in indexes:
+            peers = [peer for peer in indexes
+                     if peer != sender and normalize_pair(sender, peer) not in allowed]
+            if peers:
+                blocked[sender] = peers
+        return blocked
+
+    def program_nft_rules(self, blocked, mode):
+        """one output hook rule per sender: only that sender's sockets match, everything else is left alone."""
+
+        table = self.topology_table()
+        verdict = "reject with tcp reset" if mode == TOPO_MODE_REJECT else "drop"
+        result = sudo_run(["nft", "add", "table", "ip", table], allow_fail=True)
+        if result is None or result.returncode != 0:
+            return None
+        result = sudo_run(["nft", "add", "chain", "ip", table, "out",
+                           "{ type filter hook output priority 0 ; policy accept ; }"], allow_fail=True)
+        if result is None or result.returncode != 0:
+            sudo_run(["nft", "delete", "table", "ip", table], allow_fail=True)
+            return None
+        rules = 0
+        for sender, peers in sorted(blocked.items()):
+            cid = self.cgroup_id(sender)
+            if cid is None:
+                print(f"警告: 节点 [{sender}] 没有 cgroup，跳过它的规则")
+                continue
+            ports = ", ".join(str(self.node_by_index(peer)["port"]) for peer in sorted(peers))
+            expr = f"meta cgroup {cid} ip daddr 127.0.0.1 tcp dport {{ {ports} }} {verdict}"
+            result = sudo_run(["nft", "add", "rule", "ip", table, "out", expr], allow_fail=True)
+            if result is None or result.returncode != 0:
+                detail = (result.stderr or result.stdout).strip() if result else "sudo 不可用"
+                print(f"nft 规则没有装上: {detail}")
+                sudo_run(["nft", "delete", "table", "ip", table], allow_fail=True)
+                return None
+            rules += 1
+        return rules
+
+    def program_iptables_rules(self, blocked, mode):
+        """the policy through iptables' cgroup match, which resolves the cgroup by path."""
+
+        chain = self.topology_table()
+        verdict = (["-j", "REJECT", "--reject-with", "tcp-reset"] if mode == TOPO_MODE_REJECT
+                   else ["-j", "DROP"])
+        result = sudo_run(["iptables", "-N", chain], allow_fail=True)
+        if result is None:
+            return None
+        if result.returncode != 0 and "exist" not in (result.stderr or "").lower():
+            print(f"iptables 建链失败: {(result.stderr or result.stdout).strip()}")
+            return None
+        result = sudo_run(["iptables", "-I", "OUTPUT", "1", "-p", "tcp", "-d", "127.0.0.1",
+                           "-m", "comment", "--comment", chain, "-j", chain], allow_fail=True)
+        if result is None or result.returncode != 0:
+            return None
+        rules = 0
+        for sender, peers in sorted(blocked.items()):
+            rel_path = self.cgroup_rel_path(sender)
+            if not rel_path:
+                # without a path under the cgroup root this match can never name the sender
+                print(f"警告: 节点 [{sender}] 没有可用作 cgroup 路径的目录，这条规则无从下手")
+                self.clear_rules()
+                return None
+            ports = [self.node_by_index(peer)["port"] for peer in sorted(peers)]
+            # multiport takes at most 15 ports per rule
+            for offset in range(0, len(ports), 15):
+                ports_text = ",".join(str(port) for port in ports[offset:offset + 15])
+                rule = ["iptables", "-A", chain, "-m", "cgroup", "--path", rel_path,
+                        "-d", "127.0.0.1", "-p", "tcp", "-m", "multiport", "--dports", ports_text]
+                result = sudo_run(rule + verdict, allow_fail=True)
+                if result is None or result.returncode != 0:
+                    detail = (result.stderr or result.stdout).strip() if result else "sudo 不可用"
+                    print(f"iptables 规则没有装上: {detail}")
+                    self.clear_rules()
+                    return None
+                rules += 1
+        return rules
+
+    def program_rules(self, blocked, mode):
+        """install the block rules and prove they bite; returns (rule count, backend) or (None, None).
+
+        the path-based match goes first on purpose: on this machine's kernel (6.18, WSL2) nft's
+        ``meta cgroup`` reports 0 for every socket -- identical rules count zero packets while
+        ``iptables -m cgroup --path`` blocks exactly the right ones -- so whichever backend is tried
+        second is only accepted after the probe below confirms it really drops the link.
+        """
+        if not self.clear_rules():
+            return None, None
+        if not blocked:
+            return 0, None
+        for label, install in (("iptables", self.program_iptables_rules),
+                               ("nft", self.program_nft_rules)):
+            rules = install(blocked, mode)
+            if rules is None or not rules:
+                self.clear_rules()
+                continue
+            if self.topology_selftest(blocked):
+                return rules, label
+            print(f"{label} 的规则装上了却没有拦住，回滚后换另一种 cgroup 匹配")
+            self.clear_rules()
+        return None, None
+
+    def clear_rules(self):
+        """remove whatever this cluster installed; a missing table or chain is not a failure."""
+        ok = True
+        table = self.topology_table()
+        listed = sudo_run(["nft", "list", "table", "ip", table], allow_fail=True)
+        if listed is None:
+            return False
+        if listed.returncode == 0:
+            removed = sudo_run(["nft", "delete", "table", "ip", table], allow_fail=True)
+            ok = removed is not None and removed.returncode == 0
+        listed = sudo_run(["iptables", "-S", table], allow_fail=True)
+        if listed is not None and listed.returncode == 0:
+            sudo_run(["iptables", "-D", "OUTPUT", "-p", "tcp", "-d", "127.0.0.1",
+                      "-m", "comment", "--comment", table, "-j", table], allow_fail=True)
+            sudo_run(["iptables", "-F", table], allow_fail=True)
+            sudo_run(["iptables", "-X", table], allow_fail=True)
+        return ok
+
+    def topology_selftest(self, blocked):
+        """prove the rule bites inside a sender's cgroup and leaves every other process alone.
+
+        the first probe runs in the cgroup of a sender and must not reach a blocked peer; the second
+        runs here, outside every node cgroup, and must still reach it -- that is the isolation claim.
+        """
+        running = {node["index"] for node in self.nodes() if process_alive(self.read_pid(node))}
+        candidates = [(sender, [peer for peer in peers if peer in running])
+                      for sender, peers in sorted(blocked.items()) if sender in running]
+        candidates = [(sender, peers) for sender, peers in candidates if peers]
+        if not candidates:
+            print("自检: 没有同时运行的两端，跳过")
+            return True
+
+        sender, peers = candidates[0]
+        peer = sorted(peers)[0]
+        port = self.node_by_index(peer)["port"]
+        procs_path = self.cgroup_procs(sender)
+        if not procs_path:
+            print(f"自检: 节点 [{sender}] 没有 cgroup，跳过")
+            return True
+
+        # the probe moves itself into the sender's cgroup first, and says so when it cannot: a probe
+        # left in the login cgroup would sail through the rule and look like a failure of the rules
+        marker = f"/yyraft-{self.topology_tag()}/n{sender}"
+        probe = ("import socket, sys\n"
+                 "if sys.argv[2] not in open('/proc/self/cgroup').read():\n"
+                 "    print('NOT-IN-CGROUP')\n"
+                 "    sys.exit(2)\n"
+                 "sock = socket.socket()\n"
+                 "sock.settimeout(1.0)\n"
+                 "try:\n"
+                 "    sock.connect(('127.0.0.1', int(sys.argv[1])))\n"
+                 "except OSError:\n"
+                 "    sys.exit(0)\n"
+                 "sys.exit(3)\n")
+        command = cgroup_wrap_command(procs_path, [sys.executable, "-c", probe, str(port), marker])
+        try:
+            result = subprocess.run(command, capture_output=True, text=True, timeout=10)
+        except (OSError, subprocess.SubprocessError) as err:
+            print(f"自检: 探针没有跑起来（{err}），跳过")
+            return True
+        if result.returncode == 2:
+            print(f"自检: 探针进不了节点 [{sender}] 的 cgroup（没有 sudo 权限？），自检跳过")
+            return True
+        if result.returncode != 0:
+            print(f"自检失败: 节点 [{sender}] 的 cgroup 里仍然能连上节点 [{peer}] 的端口 {port}")
+            return False
+        print(f"自检: 节点 [{sender}] 的 cgroup 里连 {port} 已被阻断")
+
+        # a process outside every node cgroup must still reach the port: that is the isolation claim.
+        # when this script itself sits in a node's cgroup the check proves nothing, so it is skipped
+        own = cgroup_self_path()
+        if own and own in {self.cgroup_dir(node["index"]) for node in self.nodes()}:
+            print("自检: 脚本自己就在节点 cgroup 里，外溢检查跳过")
+            return True
+
+        try:
+            socket.create_connection(("127.0.0.1", port), timeout=1.0).close()
+        except OSError:
+            print(f"警告: 集群外连 {port} 也失败了；节点 [{peer}] 正在运行，这不应该发生，"
+                  "请确认规则没有波及本集群之外的进程")
+        else:
+            print(f"自检: 集群外的进程照样能连 {port}（规则没有外溢）")
+        return True
+
+    def kick_blocked_links(self, blocked):
+        """drop the TCP links the new policy forbids instead of waiting for the next heartbeat.
+
+        the inbound side of a node reports the dialler's ephemeral port, and on loopback the pair
+        (ephemeral, service port) names exactly one connection, so the forbidden pairs die at once
+        while the allowed neighbours are untouched.
+        """
+        index_of = {node["node_id"]: node["index"] for node in self.nodes()}
+        killed = 0
+        blind = set()
+        for node in self.nodes():
+            receiver = node["index"]
+            forbidden = blocked.get(receiver) or []
+            if not forbidden:
+                continue
+            data = self.p2p_status(node)
+            if data is None:
+                blind.add(receiver)
+                continue
+            for conn in data.get("connections") or []:
+                if not conn.get("is_inbound"):
+                    continue
+                if index_of.get(conn.get("node_id")) not in forbidden:
+                    continue
+                ephemeral = conn.get("remote_port")
+                if not ephemeral:
+                    blind.add(receiver)
+                    continue
+                result = sudo_run(["ss", "-K", f"sport = :{ephemeral}",
+                                   f"dport = :{node['port']}"], allow_fail=True)
+                if result is not None and result.returncode == 0:
+                    killed += 1
+        if blind:
+            print(f"有 {len(blind)} 个节点没给出可踢的连接记录（{sorted(blind)}），"
+                  "它们的链路要等心跳超时才断")
+        return killed
+
+    def observed_links(self):
+        """{(a, b): the sides reporting a RUNNING connection}, plus the nodes that did not answer."""
+        index_of = {node["node_id"]: node["index"] for node in self.nodes()}
+        links = {}
+        blind = set()
+        for node in self.nodes():
+            data = self.p2p_status(node)
+            if data is None:
+                blind.add(node["index"])
+                continue
+            for conn in data.get("connections") or []:
+                if conn.get("status") != "RUNNING":
+                    continue
+                peer = index_of.get(conn.get("node_id"))
+                if peer is None or peer == node["index"]:
+                    continue
+                links.setdefault(normalize_pair(node["index"], peer), set()).add(node["index"])
+        return links, blind
+
+    def report_links(self, allowed):
+        """compare the policy with what the nodes actually report right now."""
+        links, blind = self.observed_links()
+        missing = sorted(pair for pair in allowed if pair not in links)
+        extra = sorted(pair for pair in links if pair not in allowed)
+        text = f"  实际已连 {len(links)} 对"
+        if missing:
+            text += "；允许但还没连上: " + ", ".join(f"{a}-{b}" for a, b in missing)
+        if extra:
+            text += "；该断还没断: " + ", ".join(f"{a}-{b}" for a, b in extra)
+        print(text)
+        if blind:
+            print(f"  {len(blind)} 个节点没应答，上面的实际连接不完整: {sorted(blind)}")
+
+    def apply_topology(self, kind=None, hub=None, pairs=None, mode=None, kick=True):
+        """program the kernel so that only the allowed pairs can talk; returns whether it took effect."""
+        state = self.topology_state()
+        if kind:
+            state["kind"] = kind
+        if hub is not None:
+            state["hub"] = hub
+        if pairs is not None:
+            state["pairs"] = [list(normalize_pair(a, b)) for a, b in pairs]
+        if mode:
+            state["mode"] = mode
+
+        indexes = [node["index"] for node in self.nodes()]
+        if indexes and state["hub"] not in indexes:
+            state["hub"] = indexes[0]
+        allowed = allowed_pairs(indexes, state["kind"], state["hub"],
+                                [tuple(pair) for pair in state["pairs"]])
+        blocked = self.blocked_by_sender(allowed)
+
+        if not ensure_sudo():
+            return False
+        if blocked and self.ensure_cgroups() is None:
+            print("没有可用的 cgroup，无法区分发送方，拓扑未改动")
+            return False
+
+        rules, backend = self.program_rules(blocked, state["mode"])
+        if rules is None:
+            print("拓扑没有生效，内核里的规则已清空")
+            return False
+
+        state["backend"] = backend
+        self.meta["topology"] = state
+        self.save()
+        where = f"（{backend} 的 cgroup 匹配）" if backend else ""
+        print(f"拓扑: {self.describe_topology(state)}，允许 {len(allowed)} 对，"
+              f"规则 {rules} 条{where}，断链方式 {state['mode']}")
+
+        uncovered = [node["index"] for node in self.nodes()
+                     if process_alive(self.read_pid(node)) and not self.node_in_cgroup(node)]
+        migrated = [index for index in uncovered if self.migrate_node_into_cgroup(index)]
+        if migrated:
+            print(f"已把节点 {migrated} 迁进各自的 cgroup，但它们先建的连接可能还带着旧身份；"
+                  f"这几对链路没有立即生效就重启这些节点（菜单 11 → 6）")
+        left_out = [index for index in uncovered if index not in migrated]
+        if left_out:
+            print(f"警告: 这些节点不在自己的 cgroup 里，规则对它们无效: {left_out}")
+
+        running = [node["index"] for node in self.nodes() if process_alive(self.read_pid(node))]
+        if blocked and running:
+            if state["mode"] == TOPO_MODE_REJECT and kick:
+                print(f"已踢掉 {self.kick_blocked_links(blocked)} 条被阻断的已建连接")
+            else:
+                print("drop 模式: 已建连接要等心跳超时（约 30-60 秒）才会断")
+        if running:
+            time.sleep(1.5)
+            self.report_links(allowed)
+        return True
+
+    def show_topology_rules(self):
+        state, allowed = self.current_allowed()
+        blocked = self.blocked_by_sender(allowed)
+        blocked_pairs = sorted({normalize_pair(sender, peer)
+                                for sender, peers in blocked.items() for peer in peers})
+        print()
+        print(f"策略     : {self.describe_topology(state)}")
+        print(f"断链方式 : {state['mode']}")
+        print(f"允许对   : {len(allowed)}  " + (", ".join(f"{a}-{b}" for a, b in sorted(allowed)) or "-"))
+        print(f"被阻断对 : {len(blocked_pairs)}  "
+              + (", ".join(f"{a}-{b}" for a, b in blocked_pairs) or "-"))
+        for node in self.nodes():
+            mark = "在 cgroup 内" if self.node_in_cgroup(node) else "不在 cgroup 内"
+            print(f"  [{node['index']}] port={node['port']} cgroup={self.cgroup_dir(node['index']) or '-'}"
+                  f"  ({mark})")
+
+        table = self.topology_table()
+        print()
+        listed = sudo_run(["nft", "list", "table", "ip", table], allow_fail=True)
+        if listed is None:
+            print("(sudo 不可用，无法读取内核里的规则)")
+            return
+        if listed.returncode == 0:
+            print(listed.stdout.rstrip())
+        else:
+            print(f"内核里没有 nft 表 {table}")
+        listed = sudo_run(["iptables", "-S", table], allow_fail=True)
+        if listed is not None and listed.returncode == 0:
+            print(listed.stdout.rstrip())
+        elif listed is not None:
+            print(f"内核里也没有 iptables 链 {table}")
+
+    def pick_hub(self):
+        indexes = sorted(node["index"] for node in self.nodes())
+        print("节点序号: " + ", ".join(str(index) for index in indexes))
+        answer = input(f"选择瓶颈中心节点（默认 {indexes[0]}）: ").strip()
+        if not answer:
+            return indexes[0]
+        node = self.match_node(answer)
+        if not node:
+            print(f"没有匹配的节点: {answer}")
+            return None
+        return node["index"]
+
+    def ask_pairs(self):
+        """parse "0-1,1-2" into normalised pairs; None when the input cannot be used."""
+        answer = input("输入允许相连的节点对（如 0-1,1-2）: ").strip()
+        if not answer:
+            print("没有输入，放弃")
+            return None
+        pairs = []
+        for token in answer.replace(";", ",").replace(" ", ",").split(","):
+            token = token.strip()
+            if not token:
+                continue
+            left, sep, right = token.partition("-")
+            if not sep:
+                print(f"格式不对（要 a-b）: {token}")
+                return None
+            first, second = self.match_node(left.strip()), self.match_node(right.strip())
+            if not first or not second:
+                print(f"没有匹配的节点: {token}")
+                return None
+            if first["index"] == second["index"]:
+                print(f"两端是同一个节点: {token}")
+                return None
+            pair = normalize_pair(first["index"], second["index"])
+            if pair not in pairs:
+                pairs.append(pair)
+        if not pairs:
+            print("没有解析出任何节点对")
+            return None
+        return pairs
+
+    def switch_topology(self):
+        """the menu: pick a topology, or only flip how a forbidden link is cut."""
+        while True:
+            state = self.topology_state()
+            print()
+            print(f"当前策略: {self.describe_topology(state)}"
+                  f"  断链方式: {state['mode']}")
+            print("  1. 全连接（清除规则）")
+            print("  2. 线性连接（0-1-2-…）")
+            print("  3. 单点瓶颈（指定中心节点）")
+            print("  4. 自定义（输入允许的对）")
+            print("  5. 切换断链方式（reject / drop）")
+            print("  6. 查看策略与内核里的规则")
+            print("  0. 返回")
+            choice = input("请选择: ").strip()
+            if choice in ("0", ""):
+                return
+            if choice == "1":
+                if self.apply_topology(TOPO_FULL):
+                    print("已恢复全连接")
+                    print("提示: 被拒过的 peer 在 PeerDB 里有指数退避，重连可能需要几十秒；"
+                          "要立刻恢复可以停掉再启动相关节点")
+            elif choice == "2":
+                self.apply_topology(TOPO_LINE)
+            elif choice == "3":
+                hub = self.pick_hub()
+                if hub is not None:
+                    self.apply_topology(TOPO_STAR, hub=hub)
+            elif choice == "4":
+                pairs = self.ask_pairs()
+                if pairs is not None:
+                    self.apply_topology(TOPO_CUSTOM, pairs=pairs)
+            elif choice == "5":
+                new_mode = (TOPO_MODE_DROP if state["mode"] == TOPO_MODE_REJECT
+                            else TOPO_MODE_REJECT)
+                if state["kind"] == TOPO_FULL:
+                    state["mode"] = new_mode
+                    self.meta["topology"] = state
+                    self.save()
+                    print(f"断链方式改为 {new_mode}（当前是全连接，下次切换拓扑时生效）")
+                else:
+                    self.apply_topology(mode=new_mode)
+            elif choice == "6":
+                self.show_topology_rules()
+            else:
+                print("没有这个选项")
+
     def stop_one(self):
         node = self.pick_node()
         if not node:
@@ -1476,6 +2212,7 @@ MENU_ITEMS = [
     "12. 校验 index 范围内的交易是否一致",
     "13. 展示 p2p 网络拓扑",
     "14. 对比所有节点的 user file",
+    "15. 切换网络拓扑",
     "0. 退出",
 ]
 
@@ -1527,15 +2264,43 @@ def stop_cluster(cluster):
         print("所有节点已停止")
 
 
+def topology_exit_hint(cluster):
+    """leaving the script does not undo the policy: the rules only name cgroups and ports, so they keep
+    biting for as long as the nodes run, and the next run of the script can take them over."""
+    state = cluster.topology_state()
+    if state["kind"] == TOPO_FULL:
+        return
+    table = cluster.topology_table()
+    jump = (f"iptables -D OUTPUT -p tcp -d 127.0.0.1 -m comment --comment {table} -j {table}")
+    print()
+    print(f"提示: 拓扑策略 {cluster.describe_topology(state)} 还留在内核里（标识 {table}）")
+    print("      运行中的节点继续受它约束；要恢复全连接，下次用菜单 15 → 1，或直接:")
+    # the rules live either in an nft table or in an iptables chain: name the one that is actually
+    # there, otherwise the hint sends the user to a table that does not exist
+    backend = state.get("backend")
+    if backend == "iptables":
+        print(f"      sudo {jump}")
+        print(f"      sudo iptables -F {table} && sudo iptables -X {table}")
+    elif backend == "nft":
+        print(f"      sudo nft delete table ip {table}")
+    else:
+        print(f"      sudo nft delete table ip {table}")
+        print(f"      sudo {jump}")
+        print(f"      sudo iptables -F {table} && sudo iptables -X {table}")
+        print("      （不知道上次用的哪种匹配，三条里只有对应后端的那条会成功，其余报 not found 是正常的）")
+
+
 def wait_for_exit(cluster, reason):
     """leaving the script does not touch the nodes: stopping the cluster is only ever menu item 10.
 
     nodes were started with start_new_session, so they keep running in the background after the script exits;
     the next run of this script reuses the directories and keys, start() skips any pid still alive, and the whole environment picks up unchanged.
     """
+    topology_exit_hint(cluster)
     alive = [node for node in cluster.nodes() if process_alive(cluster.read_pid(node))]
     if not alive:
         return
+
     print()
     print(f"{len(alive)} 个节点仍在后台运行，{reason}不会停掉它们:")
     for node in alive:
@@ -1565,6 +2330,16 @@ def main():
 
     # every path from here is relative to the root, which is what keeps the socket paths short
     os.chdir(root)
+
+    # the cgroups have to exist before the first node is launched, otherwise no rule could ever name it
+    cluster.ensure_cgroups()
+    restored = cluster.topology_state()
+    if restored["kind"] != TOPO_FULL:
+        print(f"恢复上次的拓扑策略: {cluster.describe_topology(restored)}")
+        cluster.apply_topology()
+    elif sudo_available():
+        # a previous run may have died in the middle of a switch: drop what it left behind, without prompting
+        cluster.clear_rules()
 
     print(f"simple_node: {binary}")
 
@@ -1614,6 +2389,8 @@ def main():
                 cluster.show_topology()
             elif choice == "14":
                 cluster.compare_user_files()
+            elif choice == "15":
+                cluster.switch_topology()
             else:
                 print("没有这个选项")
         except (EOFError, KeyboardInterrupt):
