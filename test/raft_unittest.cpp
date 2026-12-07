@@ -3,6 +3,8 @@
 #include <variant>
 #define BOOST_TEST_MODULE RaftTest
 #include <boost/test/unit_test.hpp>
+// a case that runs once per network shape is a data case, and the shape is the dataset
+#include <boost/test/data/test_case.hpp>
 
 #include <fcntl.h>
 #include <sys/socket.h>
@@ -18,11 +20,13 @@
 #include <future>
 #include <map>
 #include <memory>
+#include <ostream>
 #include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "config.h"
@@ -333,6 +337,112 @@ private:
     std::thread _thread;
     yyasio::ErrorCode _init_error = yyasio::YYASIO_OK;
 };
+
+// ---------------------------------------------------------------------------
+// the network shapes a cluster is wired in
+// ---------------------------------------------------------------------------
+//
+// a topology is undirected adjacency over an ordered list of nodes. the order is the test's own, so
+// entry 0 is the node the test starts as initial leader and the linear shape runs away from it.
+// every edge is wired in both directions: an operation travels out as a broadcast and comes back as
+// a signature, so an edge that carried only one of the two would leave half of the exchange cut off
+enum class Topology
+{
+    full_mesh,  // every node reaches every other
+    linear,     // 0-1-2-...: a node reaches its neighbours only, everything else is relayed
+    bottleneck, // two cliques sharing the middle node, which is the only way across
+    leader_hub, // the followers are a clique, and the leader reaches the first of them only
+};
+
+using TopologyEdges = std::vector<std::pair<std::size_t, std::size_t>>;
+
+// the adjacency <topology> wires over <count> nodes, as index pairs with first < second
+TopologyEdges topology_edges(Topology topology, std::size_t count)
+{
+    TopologyEdges edges;
+    if (count < 2)
+        return edges;
+
+    const auto join = [&edges](std::size_t first, std::size_t second)
+    {
+        if (first != second)
+            edges.emplace_back(std::min(first, second), std::max(first, second));
+    };
+    const auto join_clique = [&join](std::size_t first, std::size_t last)
+    {
+        for (std::size_t a = first; a <= last; ++a)
+            for (std::size_t b = a + 1; b <= last; ++b)
+                join(a, b);
+    };
+
+    switch (topology)
+    {
+    case Topology::full_mesh:
+        join_clique(0, count - 1);
+        break;
+    case Topology::linear:
+        for (std::size_t i = 1; i < count; ++i)
+            join(i - 1, i);
+        break;
+    case Topology::bottleneck:
+    {
+        // the middle node sits in both cliques: every record that crosses between the halves goes
+        // through it, and it is the only node that can carry one across
+        const std::size_t bridge = count / 2;
+        join_clique(0, bridge);
+        join_clique(bridge, count - 1);
+        break;
+    }
+    case Topology::leader_hub:
+        join(0, 1);
+        join_clique(1, count - 1);
+        break;
+    }
+
+    std::sort(edges.begin(), edges.end());
+    edges.erase(std::unique(edges.begin(), edges.end()), edges.end());
+    return edges;
+}
+
+// a shape with the name it is reported under: the dataset value is what tells one run of a case
+// from another in the log
+struct TopologyCase
+{
+    Topology shape;
+    const char* name;
+};
+
+std::ostream& operator<<(std::ostream& os, const TopologyCase& topology)
+{
+    return os << topology.name;
+}
+
+// the shapes worth running over <count> participants. three nodes are the small cluster: a middle
+// bridge and a leader wired to one follower both come out as the same path the linear shape is (the
+// leader is planned first, so it sits at an end), and one or two nodes have no shape to vary -- only
+// the shapes that genuinely differ are run, so a case does not spend its time on the same wiring
+// twice under two names
+std::vector<TopologyCase> topologies_for(std::size_t count)
+{
+    const std::vector<TopologyCase> candidates {
+        {Topology::full_mesh, "full_mesh"},
+        {Topology::linear, "linear"},
+        {Topology::bottleneck, "bottleneck"},
+        {Topology::leader_hub, "leader_hub"},
+    };
+
+    std::vector<TopologyCase> distinct;
+    std::vector<TopologyEdges> seen;
+    for (const TopologyCase& candidate : candidates)
+    {
+        TopologyEdges edges = topology_edges(candidate.shape, count);
+        if (std::find(seen.begin(), seen.end(), edges) != seen.end())
+            continue;
+        seen.push_back(std::move(edges));
+        distinct.push_back(candidate);
+    }
+    return distinct;
+}
 
 class MockCluster
 {
@@ -646,6 +756,34 @@ public:
         const message::NodeId& node_id2)
     {
         _message_router.disconnect(node_id1, node_id2);
+    }
+
+    // wire <nodes> in <topology>: every edge of it, in both directions. connecting before the ends
+    // boot is what lets the router register the pair on its first tick, the same as connect_node()
+    void connect_topology(Topology topology, const std::vector<message::NodeId>& nodes)
+    {
+        for (const auto& [first, second] : topology_edges(topology, nodes.size()))
+        {
+            connect_node(nodes[first], nodes[second]);
+            connect_node(nodes[second], nodes[first]);
+        }
+    }
+
+    // the first direction of <topology> whose two ends never registered each other, named for the
+    // failure message, or empty once every one of them did. a pair the topology does not wire is
+    // never asked about: the router only knows the pairs it was told, and such a pair is no more a
+    // peer than two nodes in different clusters would be
+    std::string missing_topology_peer(Topology topology, const std::vector<message::NodeId>& nodes,
+                                      std::uint64_t timeout_ms) const
+    {
+        for (const auto& [first, second] : topology_edges(topology, nodes.size()))
+        {
+            if (!wait_for_peer(nodes[first], nodes[second], timeout_ms))
+                return tool::hexlify(nodes[first]) + " -> " + tool::hexlify(nodes[second]);
+            if (!wait_for_peer(nodes[second], nodes[first], timeout_ms))
+                return tool::hexlify(nodes[second]) + " -> " + tool::hexlify(nodes[first]);
+        }
+        return "";
     }
 
     // the identity, the directories and the status socket name of a node, with no thread and no
@@ -1588,7 +1726,7 @@ BOOST_AUTO_TEST_SUITE_END()
 
 BOOST_AUTO_TEST_SUITE(RaftTests)
 
-BOOST_AUTO_TEST_CASE(test_leader_startup)
+void run_leader_startup(const TopologyCase&)
 {
     MockCluster cluster;
     const message::NodeId leader = cluster.start_new_node(true);
@@ -1624,7 +1762,13 @@ BOOST_AUTO_TEST_CASE(test_leader_startup)
     cluster.stop();
 }
 
-BOOST_AUTO_TEST_CASE(test_follower_joins_initial_leader)
+// one node has no pair to wire: every shape is the empty graph, so the case runs once
+BOOST_DATA_TEST_CASE(test_leader_startup, topologies_for(1), topology)
+{
+    run_leader_startup(topology);
+}
+
+void run_follower_joins_initial_leader(const TopologyCase& topology)
 {
     MockCluster cluster;
 
@@ -1649,8 +1793,9 @@ BOOST_AUTO_TEST_CASE(test_follower_joins_initial_leader)
     // connecting before the follower finishes loading is what keeps this test from waiting out a
     // whole broadcast period: the leader's monitor fires a broadcast of its own about a second
     // after the leader boots, and a tick that finds no registered peer is wasted, pushing the next
-    // one three seconds out
-    cluster.connect_node(leader, follower);
+    // one three seconds out. the two of them are the whole cluster here -- the third identity is
+    // never started -- so every shape comes out as this one edge
+    cluster.connect_topology(topology.shape, {leader, follower});
 
     BOOST_REQUIRE_MESSAGE(cluster.wait_for_initialized(follower, 5000),
         "the state machine of the follower never loaded its genesis segment");
@@ -1705,10 +1850,17 @@ BOOST_AUTO_TEST_CASE(test_follower_joins_initial_leader)
     cluster.stop();
 }
 
+// the follower and the leader are the whole cluster here -- the third identity is never started --
+// so every shape comes out as the one edge between them
+BOOST_DATA_TEST_CASE(test_follower_joins_initial_leader, topologies_for(2), topology)
+{
+    run_follower_joins_initial_leader(topology);
+}
+
 // three nodes make a real quorum: the leader admits each operation, the peers sign it, and every
 // node applies the five in the order they were submitted -- the two followers receive them through
 // the broadcast path rather than through the HTTP call
-BOOST_AUTO_TEST_CASE(test_three_nodes_submit_in_order)
+void run_three_nodes_submit_in_order(const TopologyCase& topology)
 {
     MockCluster cluster;
 
@@ -1727,10 +1879,7 @@ BOOST_AUTO_TEST_CASE(test_three_nodes_submit_in_order)
     // both directions of every pair: an operation travels to the peers as a broadcast and comes
     // back as a signature, so neither half of the exchange may be cut off. connecting before the
     // followers boot lets the router register the peers on its first tick
-    for (const message::NodeId& from : node_ids)
-        for (const message::NodeId& to : node_ids)
-            if (from != to)
-                cluster.connect_node(from, to);
+    cluster.connect_topology(topology.shape, node_ids);
 
     cluster.start_node(follower1, false);
     cluster.start_node(follower2, false);
@@ -1740,12 +1889,9 @@ BOOST_AUTO_TEST_CASE(test_three_nodes_submit_in_order)
     BOOST_REQUIRE_MESSAGE(cluster.wait_for_initialized(follower2, 5000),
         "the state machine of the second follower never initialized");
 
-    for (const message::NodeId& node : node_ids)
-        for (const message::NodeId& peer : node_ids)
-            if (node != peer)
-                BOOST_REQUIRE_MESSAGE(cluster.wait_for_peer(node, peer, 5000),
-                    "node " << tool::hexlify(node) << " never made a peer of "
-                    << tool::hexlify(peer));
+    const std::string missing_peer = cluster.missing_topology_peer(topology.shape, node_ids, 5000);
+    BOOST_REQUIRE_MESSAGE(missing_peer.empty(),
+        "the pair " << missing_peer << " never registered each other under " << topology.name);
 
     // submitted one at a time, each waiting for the leader to record it: the index a submission takes
     // comes from the journal's next index, so a submission that races the one before it would be
@@ -1782,11 +1928,16 @@ BOOST_AUTO_TEST_CASE(test_three_nodes_submit_in_order)
     cluster.stop();
 }
 
+BOOST_DATA_TEST_CASE(test_three_nodes_submit_in_order, topologies_for(3), topology)
+{
+    run_three_nodes_submit_in_order(topology);
+}
+
 // the leadership moves along the ring the witnesses form: the incumbent submits the vote for the
 // successor that ring names, and once the vote is applied every node reports the successor -- and
 // only the successor admits what comes next. a vote for any other witness is refused on the spot
 // and leaves nothing behind, so the log does not move and the incumbent keeps the leadership
-BOOST_AUTO_TEST_CASE(test_three_nodes_switch_leader)
+void run_three_nodes_switch_leader(const TopologyCase& topology)
 {
     MockCluster cluster;
 
@@ -1801,10 +1952,7 @@ BOOST_AUTO_TEST_CASE(test_three_nodes_switch_leader)
     BOOST_REQUIRE_MESSAGE(cluster.wait_for_initialized(leader, 5000),
         "the state machine of the leader never loaded the genesis");
 
-    for (const message::NodeId& from : node_ids)
-        for (const message::NodeId& to : node_ids)
-            if (from != to)
-                cluster.connect_node(from, to);
+    cluster.connect_topology(topology.shape, node_ids);
 
     cluster.start_node(follower1, false);
     cluster.start_node(follower2, false);
@@ -1814,12 +1962,9 @@ BOOST_AUTO_TEST_CASE(test_three_nodes_switch_leader)
     BOOST_REQUIRE_MESSAGE(cluster.wait_for_initialized(follower2, 5000),
         "the state machine of the second follower never initialized");
 
-    for (const message::NodeId& node : node_ids)
-        for (const message::NodeId& peer : node_ids)
-            if (node != peer)
-                BOOST_REQUIRE_MESSAGE(cluster.wait_for_peer(node, peer, 5000),
-                    "node " << tool::hexlify(node) << " never made a peer of "
-                    << tool::hexlify(peer));
+    const std::string missing_peer = cluster.missing_topology_peer(topology.shape, node_ids, 5000);
+    BOOST_REQUIRE_MESSAGE(missing_peer.empty(),
+        "the pair " << missing_peer << " never registered each other under " << topology.name);
 
     // the two keys this case turns on: the successor the ring names, and a witness that is neither
     // the incumbent nor that successor
@@ -1937,12 +2082,17 @@ BOOST_AUTO_TEST_CASE(test_three_nodes_switch_leader)
     cluster.stop();
 }
 
+BOOST_DATA_TEST_CASE(test_three_nodes_switch_leader, topologies_for(3), topology)
+{
+    run_three_nodes_switch_leader(topology);
+}
+
 // a genesis names the group a cluster starts with, not the group it ends up with: two nodes boot
 // outside it and the incumbent admits them with one raft op, so the witness list grows from three to
 // five; a second raft op drops two of the original three, and what is left of the group keeps
 // committing. the two changes a state machine refuses -- a key already in the group, and the leader's
 // own -- are recorded as votes all the same and leave the group untouched
-BOOST_AUTO_TEST_CASE(test_add_and_remove_witnesses)
+void run_add_and_remove_witnesses(const TopologyCase& topology)
 {
     MockCluster cluster;
 
@@ -1962,10 +2112,7 @@ BOOST_AUTO_TEST_CASE(test_add_and_remove_witnesses)
 
     // every direction of every pair: the newcomers follow the log before they are voted in, which is
     // what a node has to be able to do before its signature may be counted for it
-    for (const message::NodeId& from : node_ids)
-        for (const message::NodeId& to : node_ids)
-            if (from != to)
-                cluster.connect_node(from, to);
+    cluster.connect_topology(topology.shape, node_ids);
 
     cluster.start_node(witness1, false);
     cluster.start_node(witness2, false);
@@ -1976,12 +2123,9 @@ BOOST_AUTO_TEST_CASE(test_add_and_remove_witnesses)
         BOOST_REQUIRE_MESSAGE(cluster.wait_for_initialized(node, 5000),
             "the state machine of node " << tool::hexlify(node) << " never initialized");
 
-    for (const message::NodeId& node : node_ids)
-        for (const message::NodeId& peer : node_ids)
-            if (node != peer)
-                BOOST_REQUIRE_MESSAGE(cluster.wait_for_peer(node, peer, 5000),
-                    "node " << tool::hexlify(node) << " never made a peer of "
-                    << tool::hexlify(peer));
+    const std::string missing_peer = cluster.missing_topology_peer(topology.shape, node_ids, 5000);
+    BOOST_REQUIRE_MESSAGE(missing_peer.empty(),
+        "the pair " << missing_peer << " never registered each other under " << topology.name);
 
     const std::string leader_hex = cluster.planned_pubkey(leader);
     const std::string witness1_hex = cluster.planned_pubkey(witness1);
@@ -2107,11 +2251,16 @@ BOOST_AUTO_TEST_CASE(test_add_and_remove_witnesses)
     cluster.stop();
 }
 
+BOOST_DATA_TEST_CASE(test_add_and_remove_witnesses, topologies_for(5), topology)
+{
+    run_add_and_remove_witnesses(topology);
+}
+
 // a node booting long after the group has closed and dropped the segment it would have to replay
 // cannot be caught up record by record: the peers' window no longer holds those records, so the
 // newcomer fetches the newest segment -- snapshot and journal together -- and installs it in place
 // of replaying. the segment it was never fed is what tells the two paths apart
-BOOST_AUTO_TEST_CASE(test_newcomer_fetches_segment)
+void run_newcomer_fetches_segment(const TopologyCase& topology)
 {
     MockCluster cluster;
 
@@ -2138,6 +2287,11 @@ BOOST_AUTO_TEST_CASE(test_newcomer_fetches_segment)
         Config* config = cluster.planned_config(node);
         config->raft.segment_gap = segment_gap;
         config->raft.segment_preserve_count = 1;
+        // the fetch is started only once a node counts enough live neighbours, and the default of
+        // three assumes a cluster wider than the one a topology gives every node here: in a linear
+        // chain the newcomer sees two peers, in a hub shape it is the leader that sees three. bring
+        // the trigger down to a single peer, which is the most any node is guaranteed to have
+        config->raft.segment_fetch_trigger_peer_count = 1;
     }
 
     // the group boots first, with every direction of every pair connected: it is the cluster the
@@ -2146,10 +2300,7 @@ BOOST_AUTO_TEST_CASE(test_newcomer_fetches_segment)
     BOOST_REQUIRE_MESSAGE(cluster.wait_for_initialized(leader, 5000),
         "the state machine of the leader never loaded the genesis");
 
-    for (const message::NodeId& from : group)
-        for (const message::NodeId& to : group)
-            if (from != to)
-                cluster.connect_node(from, to);
+    cluster.connect_topology(topology.shape, group);
 
     cluster.start_node(witness1, false);
     cluster.start_node(witness2, false);
@@ -2158,12 +2309,13 @@ BOOST_AUTO_TEST_CASE(test_newcomer_fetches_segment)
         BOOST_REQUIRE_MESSAGE(cluster.wait_for_initialized(node, 5000),
             "the state machine of node " << tool::hexlify(node) << " never initialized");
 
-    for (const message::NodeId& node : group)
-        for (const message::NodeId& peer : group)
-            if (node != peer)
-                BOOST_REQUIRE_MESSAGE(cluster.wait_for_peer(node, peer, 5000),
-                    "node " << tool::hexlify(node) << " never made a peer of "
-                    << tool::hexlify(peer));
+    {
+        const std::string missing_group_peer =
+            cluster.missing_topology_peer(topology.shape, group, 5000);
+        BOOST_REQUIRE_MESSAGE(missing_group_peer.empty(),
+            "the pair " << missing_group_peer << " never registered each other under "
+            << topology.name);
+    }
 
     // the log the newcomers never see: submitted one at a time, each waiting for the leader to
     // record it, so every one of them takes the index after the one before
@@ -2209,20 +2361,30 @@ BOOST_AUTO_TEST_CASE(test_newcomer_fetches_segment)
     const auto is_newcomer = [&](const message::NodeId& node) {
         return node == newcomer1 || node == newcomer2;
     };
-    for (const message::NodeId& from : node_ids)
-        for (const message::NodeId& to : node_ids)
-            if (from != to && (is_newcomer(from) || is_newcomer(to)))
-                cluster.connect_node(from, to);
+    // only the edges that touch a newcomer: the group's own edges are already carrying traffic,
+    // and a newcomer reaches the group through the one or two peers the shape gives it
+    for (const auto& [first, second] : topology_edges(topology.shape, node_ids.size()))
+    {
+        if (!is_newcomer(node_ids[first]) && !is_newcomer(node_ids[second]))
+            continue;
+        cluster.connect_node(node_ids[first], node_ids[second]);
+        cluster.connect_node(node_ids[second], node_ids[first]);
+    }
 
     cluster.start_node(newcomer1, false);
     cluster.start_node(newcomer2, false);
 
-    for (const message::NodeId& node : node_ids)
-        for (const message::NodeId& peer : node_ids)
-            if (node != peer && (is_newcomer(node) || is_newcomer(peer)))
-                BOOST_REQUIRE_MESSAGE(cluster.wait_for_peer(node, peer, 5000),
-                    "node " << tool::hexlify(node) << " never made a peer of "
-                    << tool::hexlify(peer));
+    for (const auto& [first, second] : topology_edges(topology.shape, node_ids.size()))
+    {
+        if (!is_newcomer(node_ids[first]) && !is_newcomer(node_ids[second]))
+            continue;
+        BOOST_REQUIRE_MESSAGE(cluster.wait_for_peer(node_ids[first], node_ids[second], 5000),
+            "node " << tool::hexlify(node_ids[first]) << " never made a peer of "
+            << tool::hexlify(node_ids[second]) << " under " << topology.name);
+        BOOST_REQUIRE_MESSAGE(cluster.wait_for_peer(node_ids[second], node_ids[first], 5000),
+            "node " << tool::hexlify(node_ids[second]) << " never made a peer of "
+            << tool::hexlify(node_ids[first]) << " under " << topology.name);
+    }
 
     // they land at the group's index without being fed the records below the closed segment: the
     // fetch is what carries them there
@@ -2309,11 +2471,16 @@ BOOST_AUTO_TEST_CASE(test_newcomer_fetches_segment)
     cluster.stop();
 }
 
+BOOST_DATA_TEST_CASE(test_newcomer_fetches_segment, topologies_for(5), topology)
+{
+    run_newcomer_fetches_segment(topology);
+}
+
 // a witness taken off its ring comes back to a log it did not write while it was away: the records
 // up to the snapshot on its disk are restored from that snapshot, the ones behind it from its own
 // journal, and the records the group went on without it are fetched from its peers. the three
 // sources meet at one index, and the group keeps committing once it is back
-BOOST_AUTO_TEST_CASE(test_witness_restarts_from_snapshot_and_journal)
+void run_witness_restarts_from_snapshot_and_journal(const TopologyCase& topology)
 {
     MockCluster cluster;
 
@@ -2363,10 +2530,7 @@ BOOST_AUTO_TEST_CASE(test_witness_restarts_from_snapshot_and_journal)
     BOOST_REQUIRE_MESSAGE(cluster.wait_for_initialized(leader, 5000),
         "the state machine of the leader never loaded the genesis");
 
-    for (const message::NodeId& from : node_ids)
-        for (const message::NodeId& to : node_ids)
-            if (from != to)
-                cluster.connect_node(from, to);
+    cluster.connect_topology(topology.shape, node_ids);
 
     cluster.start_node(witness1, false);
     cluster.start_node(witness2, false);
@@ -2375,12 +2539,9 @@ BOOST_AUTO_TEST_CASE(test_witness_restarts_from_snapshot_and_journal)
         BOOST_REQUIRE_MESSAGE(cluster.wait_for_initialized(node, 5000),
             "the state machine of node " << tool::hexlify(node) << " never initialized");
 
-    for (const message::NodeId& node : node_ids)
-        for (const message::NodeId& peer : node_ids)
-            if (node != peer)
-                BOOST_REQUIRE_MESSAGE(cluster.wait_for_peer(node, peer, 5000),
-                    "node " << tool::hexlify(node) << " never made a peer of "
-                    << tool::hexlify(peer));
+    const std::string missing_peer = cluster.missing_topology_peer(topology.shape, node_ids, 5000);
+    BOOST_REQUIRE_MESSAGE(missing_peer.empty(),
+        "the pair " << missing_peer << " never registered each other under " << topology.name);
 
     // the log the restarted node will find on its own disk: seven records cross the first snapshot
     // and stop there, so the segment at index 6 holds 7 behind the snapshot that opened it
@@ -2416,11 +2577,13 @@ BOOST_AUTO_TEST_CASE(test_witness_restarts_from_snapshot_and_journal)
     }
 
     // the node goes down and the group goes on without it: two of three still make the quorum, and
-    // the connection is cut first so that nothing is queued for a node that is not there
-    for (const message::NodeId& peer : {leader, witness1})
+    // the edges it has are cut first so that nothing is queued for a node that is not there
+    for (const auto& [first, second] : topology_edges(topology.shape, node_ids.size()))
     {
-        cluster.disconnect_node(witness2, peer);
-        cluster.disconnect_node(peer, witness2);
+        if (node_ids[first] != witness2 && node_ids[second] != witness2)
+            continue;
+        cluster.disconnect_node(node_ids[first], node_ids[second]);
+        cluster.disconnect_node(node_ids[second], node_ids[first]);
     }
     cluster.stop_node(witness2);
 
@@ -2471,18 +2634,21 @@ BOOST_AUTO_TEST_CASE(test_witness_restarts_from_snapshot_and_journal)
     for (std::uint64_t i = before_stop; i <= while_away; ++i)
         caught_up.push_back(payload_of(i));
 
-    for (const message::NodeId& peer : {leader, witness1})
+    // the edges it had are the ones to restore: a pair the shape never wired has nothing to bring
+    // back
+    for (const auto& [first, second] : topology_edges(topology.shape, node_ids.size()))
     {
-        cluster.connect_node(witness2, peer);
-        cluster.connect_node(peer, witness2);
+        if (node_ids[first] != witness2 && node_ids[second] != witness2)
+            continue;
+        cluster.connect_node(node_ids[first], node_ids[second]);
+        cluster.connect_node(node_ids[second], node_ids[first]);
     }
 
-    for (const message::NodeId& node : node_ids)
-        for (const message::NodeId& peer : node_ids)
-            if (node != peer)
-                BOOST_REQUIRE_MESSAGE(cluster.wait_for_peer(node, peer, 10000),
-                    "node " << tool::hexlify(node) << " never made a peer of "
-                    << tool::hexlify(peer));
+    const std::string missing_after_restart =
+        cluster.missing_topology_peer(topology.shape, node_ids, 10000);
+    BOOST_REQUIRE_MESSAGE(missing_after_restart.empty(),
+        "the pair " << missing_after_restart << " never registered each other after the restart "
+        "under " << topology.name);
 
     BOOST_REQUIRE_MESSAGE(wait_for_applied_ops(witness2, caught_up, 60000),
         "the restarted node never caught up to index " << while_away << ": "
@@ -2511,12 +2677,17 @@ BOOST_AUTO_TEST_CASE(test_witness_restarts_from_snapshot_and_journal)
     cluster.stop();
 }
 
+BOOST_DATA_TEST_CASE(test_witness_restarts_from_snapshot_and_journal, topologies_for(3), topology)
+{
+    run_witness_restarts_from_snapshot_and_journal(topology);
+}
+
 // a leader cut off from the network leaves the group behind, not stuck: the witnesses stop hearing
 // its heartbeat, and twice the heartbeat period later the two of them vote in the successor the ring
 // names -- nobody tells the old leader, which cannot even be reached. the vote is an ordinary raft
 // op, so every witness that applies it reports the new leader, and the log moves on: the successor
 // goes on taking operations, which a leadership that kept flipping could not do
-BOOST_AUTO_TEST_CASE(test_witnesses_elect_successor_after_leader_disconnects)
+void run_witnesses_elect_successor_after_leader_disconnects(const TopologyCase& topology)
 {
     MockCluster cluster;
 
@@ -2538,10 +2709,7 @@ BOOST_AUTO_TEST_CASE(test_witnesses_elect_successor_after_leader_disconnects)
     BOOST_REQUIRE_MESSAGE(cluster.wait_for_initialized(leader, 5000),
         "the state machine of the leader never loaded the genesis");
 
-    for (const message::NodeId& from : node_ids)
-        for (const message::NodeId& to : node_ids)
-            if (from != to)
-                cluster.connect_node(from, to);
+    cluster.connect_topology(topology.shape, node_ids);
 
     cluster.start_node(witness1, false);
     cluster.start_node(witness2, false);
@@ -2550,12 +2718,9 @@ BOOST_AUTO_TEST_CASE(test_witnesses_elect_successor_after_leader_disconnects)
         BOOST_REQUIRE_MESSAGE(cluster.wait_for_initialized(node, 5000),
             "the state machine of node " << tool::hexlify(node) << " never initialized");
 
-    for (const message::NodeId& node : node_ids)
-        for (const message::NodeId& peer : node_ids)
-            if (node != peer)
-                BOOST_REQUIRE_MESSAGE(cluster.wait_for_peer(node, peer, 5000),
-                    "node " << tool::hexlify(node) << " never made a peer of "
-                    << tool::hexlify(peer));
+    const std::string missing_peer = cluster.missing_topology_peer(topology.shape, node_ids, 5000);
+    BOOST_REQUIRE_MESSAGE(missing_peer.empty(),
+        "the pair " << missing_peer << " never registered each other under " << topology.name);
 
     // the incumbent is read off a status rather than taken to be the node that planned first: a
     // genesis settles the leadership on a key of its own choosing, and both the key it settled on
@@ -2593,13 +2758,16 @@ BOOST_AUTO_TEST_CASE(test_witnesses_elect_successor_after_leader_disconnects)
             "node " << tool::hexlify(node) << " never applied index 1: "
             << cluster.get_status(node).dump());
 
-    // the cut: the incumbent loses both directions to both witnesses, which still reach each other
-    // -- the quorum a vote needs is on their side of it. the incumbent keeps running and keeps
-    // naming itself; nobody asks it anything anymore
-    for (const message::NodeId& voter : voters)
+    // the cut: the incumbent loses every edge it has, and the witnesses keep the ones among
+    // themselves -- the quorum a vote needs is on their side of it. the incumbent keeps running and
+    // keeps naming itself; nobody asks it anything anymore. the leader is planned first, so it sits
+    // at an end of every shape and cutting its edges leaves the witnesses connected
+    for (const auto& [first, second] : topology_edges(topology.shape, node_ids.size()))
     {
-        cluster.disconnect_node(incumbent, voter);
-        cluster.disconnect_node(voter, incumbent);
+        if (node_ids[first] != incumbent && node_ids[second] != incumbent)
+            continue;
+        cluster.disconnect_node(node_ids[first], node_ids[second]);
+        cluster.disconnect_node(node_ids[second], node_ids[first]);
     }
 
     // nothing has moved yet: a cut that let something through would show up here, as a node that
@@ -2687,6 +2855,12 @@ BOOST_AUTO_TEST_CASE(test_witnesses_elect_successor_after_leader_disconnects)
     }
 
     cluster.stop();
+}
+
+BOOST_DATA_TEST_CASE(test_witnesses_elect_successor_after_leader_disconnects, topologies_for(3),
+    topology)
+{
+    run_witnesses_elect_successor_after_leader_disconnects(topology);
 }
 
 BOOST_AUTO_TEST_SUITE_END()
