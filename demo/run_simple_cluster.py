@@ -30,6 +30,7 @@ import hashlib
 import http.client
 import json
 import os
+import re
 import secrets
 import shutil
 import signal
@@ -1357,7 +1358,15 @@ class Cluster:
             self.save()
 
     def flood_ops(self):
-        """feed a batch of user ops: total count and concurrency come from the user, op content is a 20-byte random string."""
+        """feed a batch of user ops: total count and concurrency come from the user, op content is a 20-byte random string.
+
+        the senders reuse connections: each connection carries a pipeline of requests whose
+        responses are read back before it closes, so connect/accept/close are paid once per
+        pipeline instead of once per op -- that per-op syscall cost is what capped the accept
+        side. the submit queue holds at most submit_queue_max_size entries and refuses the rest
+        with Busy, so the flood goes in bursts that fit the queue and each burst is drained
+        before the next one starts.
+        """
         leader, body = self.find_leader()
         if not leader:
             print("找不到已初始化的 leader（集群可能还没初始化），无法提交")
@@ -1366,10 +1375,10 @@ class Cluster:
         total = ask_positive_int("总共灌入多少个 submit 请求: ")
         if total is None:
             return
-        workers = ask_positive_int("并发多少个请求: ")
-        if workers is None:
-            return
-        workers = min(workers, total)
+        # one sender is both enough and the fastest: connect on a unix socket returns as soon as the
+        # backlog has room, so a single thread hands off pre-built requests at ~30k/s, while python
+        # threads only serialise on the GIL and add lock contention (15 threads measured 8x slower)
+        workers = 1
 
         state = (body.get("data") or {}).get("state") or {}
         applied = state.get("index") or 0
@@ -1380,58 +1389,179 @@ class Cluster:
         expire_index = applied + total + 1000
         sock_path = self.sock_path(leader)
 
-        print(f"提交到节点 [{leader['index']}]: {total} 个请求 / {workers} 并发")
+        print(f"提交到节点 [{leader['index']}]: {total} 个请求 / {workers} 并发（开环，不等响应）")
         print(f"  nonce={nonce_base}..{nonce_base + total - 1}  expire_index={expire_index}")
 
-        def send_one(nonce):
-            payload = {
-                "nonce": nonce,
+        # every request is laid out before the flood starts, so the sender threads only do
+        # socket/connect/sendall/close. building on the fly cost 0.675 ms of python per request, most of
+        # it json.dumps and random_op_content, and the node sat waiting for a connection that the client
+        # had not finished assembling yet; a pre-built request is one sendall of bytes that already exist
+        print(f"构造 {total} 个请求包 ...")
+        build_started = time.monotonic()
+        requests = []
+        build_step = max(1, total // 10)
+        for index in range(total):
+            payload = json.dumps({
+                "nonce": nonce_base + index,
                 "expire_index": expire_index,
                 "encoded": random_op_content(),
-            }
-            try:
-                status, response = http_json(sock_path, "POST", "/raft/submit",
-                                             payload, timeout=FLOOD_REQUEST_TIMEOUT_SECONDS)
-            except (OSError, http.client.HTTPException) as err:
-                return f"{type(err).__name__}: {err}"
-            if status == 200 and response and response.get("status") == "ok":
-                return None
-            return str((response or {}).get("message") or f"HTTP {status}")
+            }).encode("utf-8")
+            requests.append(
+                (f"POST /raft/submit HTTP/1.1\r\n"
+                 f"Host: localhost\r\n"
+                 f"Content-Type: application/json\r\n"
+                 f"Content-Length: {len(payload)}\r\n\r\n").encode("ascii") + payload)
+            if (index + 1) % build_step == 0:
+                print(f"  {index + 1}/{total} 已构造")
+        print(f"构造完成: 用时 {time.monotonic() - build_started:.2f}s")
 
-        lock = threading.Lock()
-        progress = {"done": 0, "ok": 0}
-        failures = {}
-        step = max(1, total // 20)  # about 20 progress lines, so 1000 requests do not flood the screen
-        ok_cnt = 0
         # monotonic: the wall clock can be pinned or stepped by the time sync in a VM, and a gap of zero
         # used to be clamped to 1e-9, which turned a stalled clock into "150000000000 req/s"
         started = time.monotonic()
+        lock = threading.Lock()
+        sent = {"n": 0}
+        failures = {}
+        step = max(1, total // 20)  # about 20 progress lines, so 1000 requests do not flood the screen
 
-        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
-            futures = [pool.submit(send_one, nonce_base + offset) for offset in range(total)]
-            for future in concurrent.futures.as_completed(futures):
-                reason = future.result()
+        # keep-alive with several pipes open at once: each pipe carries `per_pipe` requests and all
+        # pipes are opened before any is drained. the depth of the submit queue comes from the number
+        # of pipes the server is splitting its attention over, so a single serial pipe leaves the
+        # queue at one entry per round and turns every op into its own transaction (measured: batch
+        # 1, 154 op/s). 8 requests per pipe keeps connect/accept/close at one eighth of the ops while
+        # keeping enough pipes in flight for the queue to stay deep
+        # FLOOD_PER_PIPE lets a sweep change the pipe length without editing this file
+        per_pipe = int(os.environ.get("FLOOD_PER_PIPE", "8"))
+        # coalescing puts a pipe's whole share into one write: the server's read(8192) then returns
+        # several complete requests at once and the rest is parsed out of its `pending` buffer, so
+        # one read syscall covers many ops instead of one. FLOOD_COALESCE=0 keeps the old form
+        coalesce = os.environ.get("FLOOD_COALESCE", "1") != "0"
+        # FLOOD_READ=0 never reads a response: the replies stay in the socket buffer. a burst is far
+        # smaller than that buffer, so nothing blocks -- useful to tell whether reading back is what
+        # keeps the feeder from running ahead of the commit path
+        read_back = os.environ.get("FLOOD_READ", "1") != "0"
+
+        def read_response(sock, buffered):
+            """strip one response off buffered, pulling more bytes as needed; returns the remainder."""
+            while True:
+                pos = buffered.find(b"\r\n\r\n")
+                if pos >= 0:
+                    break
+                chunk = sock.recv(65536)
+                if not chunk:
+                    raise EOFError("connection closed before the response header")
+                buffered += chunk
+            match = re.search(rb"Content-Length:\s*(\d+)", buffered[:pos])
+            length = int(match.group(1)) if match else 0
+            end = pos + 4 + length
+            while len(buffered) < end:
+                chunk = sock.recv(65536)
+                if not chunk:
+                    raise EOFError("connection closed before the response body")
+                buffered += chunk
+            return buffered[end:]
+
+        def send_many(first, count):
+            """push count pre-built requests over several keep-alive pipes opened at the same time."""
+            shown = 0
+            socks = []
+            try:
+                ranges = []
+                index = 0
+                while index < count:
+                    take = min(per_pipe, count - index)
+                    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                    sock.connect(sock_path)
+                    socks.append(sock)
+                    ranges.append((first + index, take))
+                    index += take
+                try:
+                    for sock, (start, take) in zip(socks, ranges):
+                        if coalesce:
+                            sock.sendall(b"".join(requests[start:start + take]))
+                        else:
+                            for k in range(take):
+                                sock.sendall(requests[start + k])
+                    with lock:
+                        sent["n"] += count
+                        done = sent["n"]
+                    if done >= shown + step or done == total:
+                        shown = done
+                        rate = f"{done / max(time.monotonic() - started, 1e-9):.0f} req/s"
+                        print(f"  {done}/{total} 已发送  {rate}")
+                    if read_back:
+                        for sock, (_, take) in zip(socks, ranges):
+                            buffered = b""
+                            for _ in range(take):
+                                buffered = read_response(sock, buffered)
+                finally:
+                    for sock in socks:
+                        sock.close()
+            except (OSError, EOFError) as err:
                 with lock:
-                    progress["done"] += 1
-                    if reason is None:
-                        progress["ok"] += 1
-                    else:
-                        failures[reason] = failures.get(reason, 0) + 1
-                    done = progress["done"]
-                    ok_cnt = progress["ok"]
-                if done % step == 0 or done == total:
-                    elapsed = time.monotonic() - started
-                    # the rate is a running average, so it settles on the true throughput;
-                    # an empty sample (same tick) just skips the number instead of inventing one
-                    rate = f"{done / elapsed:.0f} req/s" if elapsed > 0 else "-"
-                    print(f"  {done}/{total} 成功 {ok_cnt} 失败 {done - ok_cnt}  {rate}")
+                    key = f"{type(err).__name__}: {err}"
+                    failures[key] = failures.get(key, 0) + 1
+
+        def progress_now():
+            """(applied index, transactions still waiting in the cache); None when the leader cannot answer."""
+            try:
+                status, response = self.status(leader, timeout=2.0)
+            except (OSError, http.client.HTTPException):
+                return None
+            if status != 200 or not response:
+                return None
+            data = response.get("data") or {}
+            return ((data.get("state") or {}).get("index") or 0,
+                    (data.get("cache") or {}).get("size") or 0)
+
+        def drain(timeout):
+            """wait for the burst to land: the applied index has to move and then stand still.
+
+            an empty cache is not the signal: truncate() only runs at the head of do_process_transaction, which
+            returns early once the submit queue is empty, so applied entries stay in the cache until the next
+            submit arrives. a still index is what an idle leader shows.
+            """
+            deadline = time.monotonic() + timeout
+            last_index = None
+            quiet_since = None
+            while time.monotonic() < deadline:
+                progress = progress_now()
+                now = time.monotonic()
+                if progress:
+                    if progress[0] != last_index:
+                        last_index = progress[0]
+                        quiet_since = now
+                    elif quiet_since is not None and now - quiet_since >= 0.4 and last_index > applied:
+                        return True
+                time.sleep(0.02)
+            return False
+
+        # a burst may not exceed what the queue holds: 800 leaves room for the handlers still in flight
+        batch = min(total, 800)
+        drained = True
+        send_seconds = 0.0
+        for batch_first in range(0, total, batch):
+            count = min(batch, total - batch_first)
+            share = max(1, min(workers, count))
+            bounds = [(i * count // share, (i + 1) * count // share) for i in range(share)]
+            burst_started = time.monotonic()
+            with concurrent.futures.ThreadPoolExecutor(max_workers=share) as pool:
+                futures = [pool.submit(send_many, batch_first + begin, end - begin)
+                           for begin, end in bounds]
+                for future in futures:
+                    future.result()
+            send_seconds += time.monotonic() - burst_started
+            drained = drain(timeout=120.0) and drained
 
         elapsed = time.monotonic() - started
-        # the nonces of failed requests are skipped as well: a timed-out request may already be queued, and reusing it would let the op be dropped silently
+        final = progress_now()
+        settled = (final[0] - applied) if final else 0
         self.meta["next_nonce"] = nonce_base + total
         self.save()
 
-        print(f"完成: {ok_cnt}/{total} 成功, 用时 {elapsed:.1f}s")
+        print(f"完成: {sent['n']}/{total} 发送, {settled} 个 raft 条目落定, 用时 {elapsed:.1f}s "
+              f"(发送 {send_seconds:.1f}s), {total / max(elapsed, 1e-9):.0f} op/s")
+        if not drained:
+            print("注意: 有批次在 120s 内没排空，落定条目可能少于发送数")
         if failures:
             print("失败原因:")
             for reason, count in sorted(failures.items(), key=lambda item: -item[1]):

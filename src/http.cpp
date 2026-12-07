@@ -140,31 +140,39 @@ yyasio::Task<void> SimpleHttpServer::do_stop()
 }
 
 // TODO: handle malicious http request
-yyasio::Task<bool> SimpleHttpServer::get_http_request_body(int conn_fd, std::string* method, std::string* uri, std::string* body)
+yyasio::Task<bool> SimpleHttpServer::get_http_request_body(int conn_fd, std::string* method,
+    std::string* uri, std::string* body, std::string* pending, bool* keep_alive)
 {
-    // this is enough for header
-    std::string data(8192, 0);
-    int n = co_await yyasio::read(_scheduler, conn_fd, data.data(), data.size());
-    if (n <= 0)
+    // a keep-alive connection may already hold the start of the next request, so the buffered
+    // bytes are searched for the header delimiter first and read() only runs when it is missing
+    auto delim = pending->find("\r\n\r\n");
+    while (delim == std::string::npos)
     {
-        LOG_ERROR(sLogger)
-            ("ReadHttpBodyFail", n);
-        co_return false;
-    }
-    auto pos = data.find("\r\n\r\n");
-    if (pos == std::string::npos)
-    {
-        // header is too large, give up
-        LOG_ERROR(sLogger)
-            ("CannotFindHeaderDelimiter", data.size());
-        co_return false;
+        // this is enough for header
+        char chunk[8192];
+        int n = co_await yyasio::read(_scheduler, conn_fd, chunk, sizeof chunk);
+        if (n <= 0)
+        {
+            LOG_DEBUG(sLogger)
+                ("ReadHttpBodyFail", n);
+            co_return false;
+        }
+        pending->append(chunk, static_cast<std::size_t>(n));
+        if (pending->size() > 64 * 1024)
+        {
+            // header is too large, give up
+            LOG_ERROR(sLogger)
+                ("CannotFindHeaderDelimiter", pending->size());
+            co_return false;
+        }
+        delim = pending->find("\r\n\r\n");
     }
 
     std::string header;
-    header.assign(data.begin(), data.begin() + pos + 2);
-    body->assign(data.begin() + pos + 4, data.begin() + n);
+    header.assign(pending->begin(), pending->begin() + delim + 2);
 
-    pos = 0;
+    std::size_t pos = 0;
+    std::string version;
     std::map<std::string, std::string> header_values;
     for (; pos < header.size();)
     {
@@ -178,7 +186,7 @@ yyasio::Task<bool> SimpleHttpServer::get_http_request_body(int conn_fd, std::str
             size_t sp2 = line.find(' ', sp1 + 1);
             *method = line.substr(0, sp1);
             *uri = line.substr(sp1 + 1, sp2 - sp1 - 1);
-            std::string version = line.substr(sp2 + 1);
+            version = line.substr(sp2 + 1);
 
             pos = line_end + 2;
             continue;
@@ -198,26 +206,23 @@ yyasio::Task<bool> SimpleHttpServer::get_http_request_body(int conn_fd, std::str
         pos = line_end + 2;
     }
 
+    // HTTP/1.1 keeps the connection open unless the client says otherwise. a client that sends
+    // "close" reads until EOF, so a server that keeps it open leaves that client waiting for a
+    // timeout -- and HTTP/1.0 has to ask for the opposite explicitly
+    const std::string connection = header_values.contains("connection")
+        ? detail::to_lower(header_values["connection"]) : std::string();
+    if (connection.find("close") != std::string::npos)
+        *keep_alive = false;
+    else if (connection.find("keep-alive") != std::string::npos)
+        *keep_alive = true;
+    else
+        *keep_alive = version != "HTTP/1.0";
+
     // if content_length is not set, regard as 0
     size_t content_length = 0;
     if (header_values.contains("content-length"))
     {
         content_length = std::stoul(header_values["content-length"]);
-    }
-
-    if (content_length == body->size())
-    {
-        co_return true;
-    }
-
-    if (content_length < body->size())
-    {// something error happens
-
-        LOG_DEBUG(sLogger)
-            ("Reason", "ContentLength less than BodySize")
-            ("ContentLength", content_length)
-            ("BodySize", body->size());
-        co_return false;
     }
 
     if (content_length > 32 * 1024)
@@ -228,38 +233,45 @@ yyasio::Task<bool> SimpleHttpServer::get_http_request_body(int conn_fd, std::str
         co_return false;
     }
 
-    // body->size() is content_length right after the resize below, so the number of
-    // bytes we already have must be sampled *before* growing the buffer; using
-    // body->size() as the offset afterwards writes past the end of the string.
-    const size_t have = body->size();
-    const size_t more_bytes_to_read = content_length - have;
-    body->resize(content_length);
-
-    size_t got = 0;
-    while (got < more_bytes_to_read)
+    // the body may already be partly buffered: grow to the declared length, then read the rest.
+    // body_start is sampled before the resize for the same reason as before -- resize moves the
+    // contents, so an offset taken afterwards points at zeros
+    const std::size_t body_start = delim + 4;
+    if (pending->size() - body_start < content_length)
     {
-        // a single read may deliver fewer bytes than requested
-        n = co_await yyasio::read(_scheduler, conn_fd, body->data() + have + got,
-            more_bytes_to_read - got);
-        if (n <= 0)
+        const std::size_t have = pending->size() - body_start;
+        pending->resize(body_start + content_length);
+
+        std::size_t got = have;
+        while (got < content_length)
         {
-            LOG_ERROR(sLogger)
-                ("Reason", "ReadBodyFailed")
-                ("Read", n)
-                ("Remaining", more_bytes_to_read - got);
-            co_return false;
+            // a single read may deliver fewer bytes than requested
+            int n = co_await yyasio::read(_scheduler, conn_fd, pending->data() + body_start + got,
+                content_length - got);
+            if (n <= 0)
+            {
+                LOG_ERROR(sLogger)
+                    ("Reason", "ReadBodyFailed")
+                    ("Read", n)
+                    ("Remaining", content_length - got);
+                co_return false;
+            }
+            got += static_cast<std::size_t>(n);
         }
-        got += static_cast<size_t>(n);
     }
+
+    body->assign(pending->data() + body_start, content_length);
+    // bytes past this request belong to the next one on the same connection
+    pending->erase(0, body_start + content_length);
     co_return true;
 }
 
-yyasio::Task<bool> SimpleHttpServer::send_http_response_body(int conn_fd, const std::string& response_body)
+yyasio::Task<bool> SimpleHttpServer::send_http_response_body(int conn_fd, const std::string& response_body, bool keep_alive)
 {
     std::string response = "HTTP/1.1 200 OK\r\n"
          "Content-Type: application/json\r\n"
          "Content-Length: " + std::to_string(response_body.size()) + "\r\n"
-         "Connection: close\r\n"
+         "Connection: " + (keep_alive ? "keep-alive" : "close") + "\r\n"
          "\r\n" + response_body;
 
     size_t total_written = 0;
@@ -285,58 +297,60 @@ yyasio::Task<void> SimpleHttpServer::handle_connection(int conn_fd)
 
 yyasio::Task<void> SimpleHttpServer::handle_connection_body(int conn_fd)
 {
-    std::string method, uri, body;
-    bool suc = co_await get_http_request_body(conn_fd, &method, &uri, &body);
-    if (!suc)
+    // one connection may carry many requests: a client that keeps it open pays connect/accept/close
+    // once instead of once per request, which is where most of the per-op syscall cost sat
+    std::string pending;
+    while (!_stopping)
     {
-        co_await io::close(_scheduler, conn_fd);
-        LOG_ERROR(sLogger)
-            ("Reason", "HTTPRequestParseFailed");
-        co_return;
-    }
+        std::string method, uri, body;
+        bool keep_alive = true;
+        bool suc = co_await get_http_request_body(conn_fd, &method, &uri, &body, &pending, &keep_alive);
+        if (!suc)
+            break; // the peer closed, or the request was broken beyond repair
 
-    LOG_DEBUG(sLogger)
-        ("Event", "GotHttpRequest")
-        ("Method", method)
-        ("URI", uri)
-        ("Body", body);
-
-    auto iter = _json_handlers.find(std::make_tuple(method, uri));
-    if (iter == _json_handlers.end())
-    {
-        // Better return http code 404
-        co_await io::close(_scheduler, conn_fd);
-        LOG_ERROR(sLogger)
-            ("Reason", "HTTPRequestHandlerNotFound")
+        LOG_DEBUG(sLogger)
+            ("Event", "GotHttpRequest")
             ("Method", method)
-            ("URI", uri);
-        co_return;
-    }
+            ("URI", uri)
+            ("Body", body);
 
-    // the body is the request: a handler that takes fields reads them from here. an empty body
-    // (the status GET) is an empty object, and a body that does not parse as JSON is refused
-    // rather than handed over half-read
-    nlohmann::json request = nlohmann::json::object();
-    if (!body.empty())
-    {
-        request = nlohmann::json::parse(body, nullptr, false);
-        if (request.is_discarded())
+        auto iter = _json_handlers.find(std::make_tuple(method, uri));
+        if (iter == _json_handlers.end())
         {
-            co_await io::close(_scheduler, conn_fd);
+            // Better return http code 404
             LOG_ERROR(sLogger)
-                ("Reason", "HTTPRequestBodyNotJson")
-                ("Body", body);
-            co_return;
+                ("Reason", "HTTPRequestHandlerNotFound")
+                ("Method", method)
+                ("URI", uri);
+            break;
         }
-    }
 
-    nlohmann::json response;
-    // the handler is copied out of the map: it is invoked as a coroutine and may suspend,
-    // so its captures (this pointers and the like) have to outlive the call
-    json_http_handler handler = iter->second;
-    co_await handler(request, response);
-    const auto resp_str = response.dump();
-    suc = co_await send_http_response_body(conn_fd, resp_str);
+        // the body is the request: a handler that takes fields reads them from here. an empty body
+        // (the status GET) is an empty object, and a body that does not parse as JSON is refused
+        // rather than handed over half-read
+        nlohmann::json request = nlohmann::json::object();
+        if (!body.empty())
+        {
+            request = nlohmann::json::parse(body, nullptr, false);
+            if (request.is_discarded())
+            {
+                LOG_ERROR(sLogger)
+                    ("Reason", "HTTPRequestBodyNotJson")
+                    ("Body", body);
+                break;
+            }
+        }
+
+        nlohmann::json response;
+        // the handler is copied out of the map: it is invoked as a coroutine and may suspend,
+        // so its captures (this pointers and the like) have to outlive the call
+        json_http_handler handler = iter->second;
+        co_await handler(request, response);
+        const auto resp_str = response.dump();
+        suc = co_await send_http_response_body(conn_fd, resp_str, keep_alive);
+        if (!suc || !keep_alive)
+            break;
+    }
     co_await io::close(_scheduler, conn_fd);
 }
 

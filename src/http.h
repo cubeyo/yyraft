@@ -122,8 +122,9 @@ private:
     yyasio::Task<void> do_stop();
 
     // return true on success
-    yyasio::Task<bool> get_http_request_body(int conn_fd, std::string* method, std::string* uri, std::string* body);
-    yyasio::Task<bool> send_http_response_body(int conn_fd, const std::string& response);
+    yyasio::Task<bool> get_http_request_body(int conn_fd, std::string* method, std::string* uri,
+        std::string* body, std::string* pending, bool* keep_alive);
+    yyasio::Task<bool> send_http_response_body(int conn_fd, const std::string& response, bool keep_alive);
 
     yyasio::Task<void> handle_connection(int conn_fd);
     yyasio::Task<void> handle_connection_body(int conn_fd);
