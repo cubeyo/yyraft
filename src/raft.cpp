@@ -189,9 +189,13 @@ bool Node::on_transaction_message_received(message::NodeId peer, const message::
             if (!_cache.contains(tx_info))
                 new_advertisement_received = true;
         }
-        const auto& sigs = tx_with_sigs.signatures;
+        // the sender holds these signatures by definition, so it goes into the seen set before the
+        // pairs are recorded: that is what stops them being fed back to it
+        message::SigSeenMap sigs = tx_with_sigs.signatures;
+        for (auto& [sig, seen] : sigs)
+            seen.insert(peer);
+
         _counters.sigs_received += sigs.size();
-        status->tx_sigs_they_feeded[tx_info].insert(sigs.begin(), sigs.end());
         bool tx_exists = false;
         auto add_cnt = _cache.add_signatures(tx_info, sigs, &tx_exists);
         if (add_cnt > 0)
@@ -347,6 +351,8 @@ void Node::unregister_peer(message::NodeId peer)
         size_t removed = _peer_status.erase(peer);
         assert(removed == 1);
         _fetching_db.on_peer_disconnected(peer);
+        // what this peer holds goes with it: after it comes back it has to be fed again
+        _cache.on_peer_disconnected(peer);
         LOG_INFO(sLogger)
             ("Event", "PeerUnregistered")
             ("Peer", tool::hexlify(peer));
@@ -1345,37 +1351,69 @@ void Node::advertise_transactions()
 
 void Node::feed_signatures()
 {
+    // the round is planned before anything is marked: a peer's message has to name the others that
+    // are fed in the same round, or the receiver feeds them the same signature all over again
+    std::vector<std::pair<message::NodeId, message::TxSigMap>> plan;
+    std::map<message::TxInfo, message::SigSeenMap, message::TxInfoCmp> fed_this_round;
+
     for (const auto& [peer, peer_status] : _peer_status)
     {
         if (peer_status->applied_index == message::RaftMessage::kInvalidIndex)
             continue;
 
-        message::TxSigMap sigs_to_feed;
+        message::TxSigMap feed;
         _cache.get_signatures_to_feed(
-            &peer_status->sigs_feeded_seq,
-            peer_status->tx_sigs_they_feeded,
-            peer_status->tx_sigs_we_feeded,
+            peer,
             peer_status->applied_index,
-            &sigs_to_feed,
+            &peer_status->sigs_feeded_seq,
+            &feed,
             _config.raft.max_signatures_to_feed_per_batch);
 
-        if (sigs_to_feed.empty())
+        if (feed.empty())
             continue;
 
-        for (const auto& [tx_info, sigs] : sigs_to_feed)
+        for (const auto& [tx_info, sigs] : feed)
+            for (const auto& [sig, seen] : sigs)
+                fed_this_round[tx_info][sig].insert(peer);
+
+        plan.emplace_back(peer, std::move(feed));
+    }
+
+    if (plan.empty())
+        return;
+
+    for (const auto& [tx_info, sigs] : fed_this_round)
+        for (const auto& [sig, peers] : sigs)
+            _cache.mark_known(peers, tx_info, sig);
+
+    for (const auto& [peer, feed] : plan)
+    {
+        for (const auto& [tx_info, sigs] : feed)
         {
-            peer_status->add_sigs_we_feed(tx_info, sigs);
-            add_tx_feed_message(peer, tx_info, {}, sigs);
+            message::SigSeenMap to_feed;
+            for (const auto& [sig, seen] : sigs)
+            {
+                auto& holders = to_feed[sig];
+                holders = seen;
+                const auto& round_holders = fed_this_round[tx_info][sig];
+                holders.insert(round_holders.begin(), round_holders.end());
+                holders.erase(peer);
+            }
+            add_tx_feed_message(peer, tx_info, {}, std::move(to_feed));
         }
     }
 }
 
 void Node::feed_transactions_fast(std::uint64_t applied_index)
 {
+    // who is handed what, and who therefore holds it once the round is over
+    std::vector<std::pair<message::NodeId, std::vector<message::TxInfo>>> plan;
+    std::map<message::TxInfo, std::set<message::NodeId>, message::TxInfoCmp> holders;
+
     for (const auto& [peer, peer_status] : _peer_status)
     {
         auto quota = get_feed_tx_quota(peer);
-        message::TxSigMap sigs_to_feed;
+        std::vector<message::TxInfo> fed;
         auto iter = peer_status->tx_they_want.lower_bound(applied_index + 1);
         while (iter != peer_status->tx_they_want.end())
         {
@@ -1391,14 +1429,46 @@ void Node::feed_transactions_fast(std::uint64_t applied_index)
 
             for (const auto& [tx_info, item] : arr)
             {
-                message::SigSet sigs;
-                for (const auto& sig : item->signatures)
-                    sigs.insert(sig.first);
-                peer_status->add_sigs_we_feed(tx_info, sigs);
-                add_tx_feed_message(peer, tx_info, item->tx, std::move(sigs));
+                fed.push_back(tx_info);
+                holders[tx_info].insert(peer);
             }
             iter = peer_status->tx_they_want.erase(iter);
-            quota -= arr.size();
+            quota -= static_cast<std::uint32_t>(arr.size());
+        }
+
+        if (!fed.empty())
+            plan.emplace_back(peer, std::move(fed));
+    }
+
+    if (plan.empty())
+        return;
+
+    for (const auto& [tx_info, peers] : holders)
+    {
+        auto item = _cache.get(tx_info);
+        if (!item)
+            continue;
+        for (const auto& [sig, val] : item->signatures)
+            _cache.mark_known(peers, tx_info, sig);
+    }
+
+    for (const auto& [peer, fed] : plan)
+    {
+        for (const auto& tx_info : fed)
+        {
+            auto item = _cache.get(tx_info);
+            if (!item)
+                continue;
+
+            message::SigSeenMap sigs;
+            for (const auto& [sig, val] : item->signatures)
+            {
+                auto& seen = sigs[sig];
+                seen = std::get<2>(val);
+                seen.insert(holders[tx_info].begin(), holders[tx_info].end());
+                seen.erase(peer);
+            }
+            add_tx_feed_message(peer, tx_info, item->tx, std::move(sigs));
         }
     }
 }
@@ -1429,8 +1499,12 @@ yyasio::Task<void> Node::feed_transactions_slow(std::uint64_t applied_index)
             {
                 quota--;
                 message::TxInfo tx_info(tx.index, tool::get_tx_id(tx));
-                peer_status->add_sigs_we_feed(tx_info, sigs);
-                add_tx_feed_message(peer, tx_info, std::move(tx), std::move(sigs));
+                // these signatures come out of the journal of an applied transaction, the cache no
+                // longer holds it, so nothing is known about who holds them
+                message::SigSeenMap feed;
+                for (const auto& sig : sigs)
+                    feed[sig];
+                add_tx_feed_message(peer, tx_info, std::move(tx), std::move(feed));
                 iter = peer_status->tx_they_want.erase(iter);
             }
             else if (got.code() == ErrCode::NotFound)
@@ -1981,8 +2055,6 @@ void Node::dump_status(RaftStatus* status) const
         item.tx_they_advertised = peer_status.tx_they_advertised.size();
         item.tx_they_newly_advertised = peer_status.tx_they_newly_advertised.size();
         item.sigs_we_advertised_id = peer_status.sigs_feeded_seq;
-        item.tx_sigs_they_feeded = peer_status.tx_sigs_they_feeded.size();
-        item.tx_sigs_we_feeded = peer_status.tx_sigs_we_feeded.size();
         item.tx_they_want = peer_status.tx_they_want.size();
         item.segment_data_they_want = peer_status.segment_data_they_want.size();
 

@@ -72,6 +72,7 @@ using yyraft::encryption::pubkey_t;
 using yyraft::encryption::seckey_t;
 using yyraft::encryption::signature_t;
 using yyraft::message::SigSet;
+using yyraft::message::NodeId;
 using yyraft::message::Transaction;
 using yyraft::message::TxInfo;
 using yyraft::message::TxInfoSet;
@@ -389,39 +390,50 @@ BOOST_AUTO_TEST_CASE(test_signatures_to_feed_offers_each_signature_once)
     cache.add_signature(info_of(tx82), sig2, &exists);
     // tx83 carries no signature at all, so there is nothing to offer for it
 
-    // this node sent sig0 with the body earlier, and the peer said it holds sig1: between them they
-    // cover 81, so the log has nothing left to offer for it
-    TxSigMap already;
-    already[info_of(tx81)] = SigSet {sig0};
-    TxSigMap theirs;
-    theirs[info_of(tx81)] = SigSet {sig1};
+    // this peer holds sig0 and sig1 already, one from us and one from somebody else: between them
+    // they cover 81, so the log has nothing left to offer for it
+    const NodeId peer_a {0xaa};
+    const NodeId peer_b {0xbb};
+    cache.mark_known(peer_a, info_of(tx81), SigSet {sig0});
+    cache.mark_known(peer_a, info_of(tx81), SigSet {sig1});
 
     std::uint64_t cursor = 0;
     TxSigMap to_feed;
-    cache.get_signatures_to_feed(&cursor, theirs, already, 0, &to_feed, 1000);
+    cache.get_signatures_to_feed(peer_a, 0, &cursor, &to_feed, 1000);
     BOOST_CHECK_MESSAGE(to_feed.count(info_of(tx81)) == 0,
         "a body the peer already holds every signature of was fed again");
     BOOST_REQUIRE_MESSAGE(to_feed.count(info_of(tx82)) == 1,
         "the signature the peer is missing was not offered");
-    BOOST_CHECK_MESSAGE(to_feed.at(info_of(tx82)) == SigSet {sig2},
+    BOOST_CHECK_MESSAGE(to_feed.at(info_of(tx82)).contains(sig2),
         "the offered signature set is not the one the peer lacks");
     BOOST_CHECK_MESSAGE(to_feed.count(info_of(tx83)) == 0,
         "a body with no signatures produced a feed entry");
     BOOST_CHECK_MESSAGE(cursor > 0, "the cursor did not move over the log it read");
 
+    // what a peer holds is recorded per peer: the same log still holds both signatures for
+    // another one, whatever the first peer was told
+    std::uint64_t other_cursor = 0;
+    TxSigMap for_other;
+    cache.get_signatures_to_feed(peer_b, 0, &other_cursor, &for_other, 1000);
+    BOOST_REQUIRE_MESSAGE(for_other.count(info_of(tx81)) == 1,
+        "the signatures another peer is missing were not offered");
+    BOOST_CHECK_MESSAGE(for_other.at(info_of(tx81)).size() == 2u,
+        "a peer was told about fewer signatures than the log holds for it");
+
     // the cursor is the record of what was handed out: a second pass over the same log offers
     // nothing, however many times the broadcast loop comes round
     TxSigMap again;
-    cache.get_signatures_to_feed(&cursor, theirs, already, 0, &again, 1000);
+    cache.get_signatures_to_feed(peer_a, 0, &cursor, &again, 1000);
     BOOST_CHECK_MESSAGE(again.empty(), "a second pass over an unchanged log fed " << again.size());
 
     // a signature merged after the cursor is the next thing the log hands out
     const signature_t sig3 = sign_with(1, tx82);
     cache.add_signature(info_of(tx82), sig3, &exists);
     TxSigMap later;
-    cache.get_signatures_to_feed(&cursor, theirs, already, 0, &later, 1000);
+    cache.get_signatures_to_feed(peer_a, 0, &cursor, &later, 1000);
     BOOST_REQUIRE_MESSAGE(later.count(info_of(tx82)) == 1, "the new signature was not offered");
-    BOOST_CHECK_MESSAGE(later.at(info_of(tx82)) == SigSet {sig3},
+    BOOST_CHECK_MESSAGE(later.at(info_of(tx82)).contains(sig3) &&
+        later.at(info_of(tx82)).size() == 1u,
         "the cursor handed out something other than the signature added after it");
 }
 
@@ -439,26 +451,28 @@ BOOST_AUTO_TEST_CASE(test_signatures_to_feed_honours_the_quota)
     bool exists = false;
     cache.add_signatures(info_of(tx91), SigSet {sig0, sig1, sig2}, &exists);
 
-    const TxSigMap theirs;
-    const TxSigMap already;
+    const NodeId peer {0x91};
     std::uint64_t cursor = 0;
 
     TxSigMap first;
-    cache.get_signatures_to_feed(&cursor, theirs, already, 0, &first, 1);
+    cache.get_signatures_to_feed(peer, 0, &cursor, &first, 1);
     BOOST_REQUIRE_EQUAL(first.at(info_of(tx91)).size(), 1u);
 
     TxSigMap rest;
-    cache.get_signatures_to_feed(&cursor, theirs, already, 0, &rest, 100);
+    cache.get_signatures_to_feed(peer, 0, &cursor, &rest, 100);
     BOOST_REQUIRE_EQUAL(rest.at(info_of(tx91)).size(), 2u);
 
     // one at a time, with no overlap: three signatures in the log cost three offers
-    SigSet offered = first.at(info_of(tx91));
-    offered.insert(rest.at(info_of(tx91)).begin(), rest.at(info_of(tx91)).end());
+    SigSet offered;
+    for (const auto& entry : first.at(info_of(tx91)))
+        offered.insert(entry.first);
+    for (const auto& entry : rest.at(info_of(tx91)))
+        offered.insert(entry.first);
     BOOST_CHECK_MESSAGE(offered == SigSet({sig0, sig1, sig2}), "the two passes overlapped");
 
     // the log is drained, and it says so rather than repeating itself
     TxSigMap drained;
-    cache.get_signatures_to_feed(&cursor, theirs, already, 0, &drained, 100);
+    cache.get_signatures_to_feed(peer, 0, &cursor, &drained, 100);
     BOOST_CHECK_MESSAGE(drained.empty(), "a drained log fed " << drained.size());
 }
 

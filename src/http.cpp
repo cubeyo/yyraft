@@ -511,8 +511,6 @@ nlohmann::json peer_to_json(const raft::RaftStatus::PeerStatus_& peer)
     // the collections are answered as their element counts
     one["tx_they_advertised"] = peer.tx_they_advertised;
     one["tx_they_newly_advertised"] = peer.tx_they_newly_advertised;
-    one["tx_sigs_we_feeded"] = peer.tx_sigs_we_feeded;
-    one["tx_sigs_they_feeded"] = peer.tx_sigs_they_feeded;
     one["tx_they_want"] = peer.tx_they_want;
     one["segment_data_they_want"] = peer.segment_data_they_want;
     return one;
@@ -576,6 +574,7 @@ nlohmann::json cache_to_json(const raft::TransactionCacheStatus& cache)
     nlohmann::json one;
     one["size"] = cache.size;
     one["pending_signatures"] = cache.pending_signatures;
+    one["peer_known_signatures"] = cache.peer_known_signatures;
     one["smallest_index"] = index_to_json(cache.smallest_index);
     one["largest_index"] = index_to_json(cache.largest_index);
     return one;

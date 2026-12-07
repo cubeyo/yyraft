@@ -31,9 +31,9 @@ using SegmentDataDescSet = std::set<message::SegmentFileDataDesc, message::Segme
 
 // in-memory record of each peer during connection lifecycle
 // 1. transaction we advertised to this peer
-// 2. transaction signatures we advertised to this peer
-// 3. transaction this peer advertised to us
-// 4. transaction signatures this peer advertised to us
+// 2. transaction this peer advertised to us
+// which signatures a peer holds is kept by the transaction cache, not here: it has to survive the
+// connection, and it is what the seen sets carried in a feed message are recorded into
 struct PeerStatus
 {
     // discard all in-memory records with index <= applied_index
@@ -44,8 +44,6 @@ struct PeerStatus
         message::TxInfo tx_info {cur_before, {0}};
         tx_they_advertised.erase(tx_they_advertised.begin(), tx_they_advertised.lower_bound(tx_info));
         tx_they_newly_advertised.erase(tx_they_newly_advertised.begin(), tx_they_newly_advertised.lower_bound(tx_info));
-        tx_sigs_we_feeded.erase(tx_sigs_we_feeded.begin(), tx_sigs_we_feeded.lower_bound(tx_info));
-        tx_sigs_they_feeded.erase(tx_sigs_they_feeded.begin(), tx_sigs_they_feeded.lower_bound(tx_info));
         // don't truncate tx_they_want here, it will be cleared when feeding
     }
 
@@ -93,11 +91,6 @@ struct PeerStatus
             std::chrono::duration_cast<std::chrono::seconds>(now - last_send).count());
     }
 
-    void add_sigs_we_feed(const message::TxInfo& tx_info, const message::SigSet& sigs)
-    {
-        tx_sigs_we_feeded[tx_info].insert(sigs.begin(), sigs.end());
-    }
-
     int ref_cnt = 0;
     std::uint64_t last_receive_timestamp = 0;
     std::uint64_t last_send_timestamp = 0;
@@ -111,9 +104,9 @@ struct PeerStatus
     // after processing peer's advertisement, place tx info here
     message::TxInfoSet tx_they_advertised;
     std::uint64_t tx_we_advertised_seq = 0;
-    message::TxSigMap tx_sigs_we_feeded;
+    /// position of the signature feed queue this peer has been scanned up to. it is the record of
+    /// what was handed out, so a second pass over an unchanged queue offers nothing
     std::uint64_t sigs_feeded_seq = 0;
-    message::TxSigMap tx_sigs_they_feeded;
 
     struct LeaderHbInfo
     {
@@ -222,8 +215,6 @@ struct RaftStatus
         std::size_t tx_they_newly_advertised = 0;
         std::size_t tx_they_advertised = 0;
         std::size_t sigs_we_advertised_id = 0;
-        std::size_t tx_sigs_they_feeded = 0;
-        std::size_t tx_sigs_we_feeded = 0;
         std::size_t tx_they_want = 0;
         std::size_t segment_data_they_want = 0;
     };
@@ -736,7 +727,7 @@ private:
         const message::NodeId& peer,
         const message::TxInfo& tx_info,
         std::optional<message::Transaction> tx_to_feed,
-        message::SigSet sigs_to_feed)
+        message::SigSeenMap sigs_to_feed)
     {
         message::TransactionMessage* exist = nullptr;
         for (auto& msg: _msgs_to_send[peer])
@@ -763,13 +754,10 @@ private:
         {
             tx_with_sigs.transaction = std::move(tx_to_feed);
         }
-        if (tx_with_sigs.signatures.empty())
+        for (auto& [sig, seen] : sigs_to_feed)
         {
-            tx_with_sigs.signatures.swap(sigs_to_feed);
-        }
-        else
-        {
-            tx_with_sigs.signatures.insert(sigs_to_feed.begin(), sigs_to_feed.end());
+            auto& target = tx_with_sigs.signatures[sig];
+            target.insert(seen.begin(), seen.end());
         }
     }
 

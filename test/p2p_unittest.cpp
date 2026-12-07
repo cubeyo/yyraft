@@ -1085,9 +1085,6 @@ BOOST_AUTO_TEST_CASE(test_peer_status_trx_records)
     const auto b = make_trx_id(0xB2);
     const auto c = make_trx_id(0xC3);
 
-    encryption::signature_t sig {};
-    sig.fill(0x5A);
-
     // --- tx_they_advertised: one entry per (index, id), duplicates are no-ops ---
     status.tx_they_advertised.insert(TxInfo{10, a});
     status.tx_they_advertised.insert(TxInfo{10, b});   // same index, different id
@@ -1124,11 +1121,8 @@ BOOST_AUTO_TEST_CASE(test_peer_status_trx_records)
     // writing it leaves the processed book untouched
     BOOST_CHECK_EQUAL(status.tx_they_advertised.count(TxInfo{30, b}), 0u);
 
-    // --- the signature books share the TxInfo keying; tx_they_want does not ---
-    status.tx_sigs_we_feeded[TxInfo{10, a}].insert(sig);
-    status.tx_sigs_they_feeded[TxInfo{20, c}].insert(sig);
-    // tx_they_want holds the bare index: one entry per index, however many transactions were
-    // advertised under it
+    // --- tx_they_want is the odd one out: it holds the bare index, one entry per index, however
+    // many transactions were advertised under it
     status.tx_they_want.insert(10);
     status.tx_they_want.insert(10);   // duplicate set insert is a no-op
     status.tx_they_want.insert(20);
@@ -1143,12 +1137,12 @@ BOOST_AUTO_TEST_CASE(test_peer_status_trx_records)
     BOOST_CHECK_EQUAL(status.tx_we_advertised_seq, 7u);
     BOOST_CHECK_EQUAL(status.sigs_feeded_seq, 11u);
 
-    // --- truncate(applied_index): index <= applied_index leaves the four books ---
-    // the four transaction books drop index <= applied_index. tx_they_want is deliberately left
+    // --- truncate(applied_index): index <= applied_index leaves the two books ---
+    // the two transaction books drop index <= applied_index. tx_they_want is deliberately left
     // out: a request leaves it only in feed_transactions_fast / feed_transactions_slow, once the
     // transaction has been fed or found to be gone. the feed path calls truncate on its own
     // schedule, so cutting requests here would drop one a feed could still answer.
-    // applied_index 19 drops everything with index <= 19 from the four books; 20 and 30 stay.
+    // applied_index 19 drops everything with index <= 19 from the two books; 20 and 30 stay.
     // the fetching book this case used to cover now lives in FetchingDB, which raft_unittest
     // exercises on its own.
     status.truncate(19);
@@ -1160,8 +1154,6 @@ BOOST_AUTO_TEST_CASE(test_peer_status_trx_records)
     // the request book does not cut
     BOOST_CHECK_EQUAL(status.tx_they_want.count(10), 1u);
     BOOST_CHECK_EQUAL(status.tx_they_want.count(20), 1u);
-    BOOST_CHECK_EQUAL(status.tx_sigs_we_feeded.count(TxInfo{10, a}), 0u);
-    BOOST_CHECK_EQUAL(status.tx_sigs_they_feeded.count(TxInfo{20, c}), 1u);
 
     // lower_bound semantics: an absent boundary index still cuts everything below it and
     // keeps everything above. The old find()-based version would have landed on end()
@@ -1179,10 +1171,8 @@ BOOST_AUTO_TEST_CASE(test_peer_status_trx_records)
     // while an entry above it stays.
     status.tx_they_want.insert(29);
     status.tx_they_newly_advertised.insert(TxInfo{29, a});
-    status.tx_sigs_we_feeded[TxInfo{29, a}].insert(sig);
     status.truncate(29);
     BOOST_CHECK_EQUAL(status.tx_they_newly_advertised.count(TxInfo{29, a}), 0u);
-    BOOST_CHECK_EQUAL(status.tx_sigs_we_feeded.count(TxInfo{29, a}), 0u);
     BOOST_CHECK_EQUAL(status.tx_they_newly_advertised.count(TxInfo{30, b}), 1u);
     // a request survives truncate whatever boundary it is given: only the feed path drops it
     BOOST_CHECK_EQUAL(status.tx_they_want.count(29), 1u);
@@ -1190,7 +1180,7 @@ BOOST_AUTO_TEST_CASE(test_peer_status_trx_records)
     // a later boundary still does not touch it either: truncate never cuts this book
     status.truncate(30);
     BOOST_CHECK_EQUAL(status.tx_they_want.count(29), 1u);
-    // ... while the four books lose everything at 30
+    // ... while the two books lose everything at 30
     BOOST_CHECK(status.tx_they_newly_advertised.empty());
 }
 

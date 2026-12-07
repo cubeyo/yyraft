@@ -6,7 +6,6 @@
 #include <variant>
 #include <vector>
 #include <map>
-#include <list>
 
 #include "message.h"
 #include "encryption.h"
@@ -28,7 +27,39 @@ struct TxAdvertiseQueueItem
     message::TxInfo tx_info {0, {}};
 };
 
-using TxSignatureMap = std::map<encryption::signature_t, std::tuple<std::uint64_t, encryption::pubkey_t>>;
+using TxSignatureMap = std::map<encryption::signature_t,
+    std::tuple<
+        std::uint64_t, // feed queue index
+        encryption::pubkey_t, // signer pubkey recovered
+        std::set<message::NodeId> // peers known to hold this signature
+    >>;
+
+/// \brief one "this peer holds this signature of this transaction" fact
+using PeerKnownSignatureKey = std::tuple<message::NodeId, message::TxInfo, encryption::signature_t>;
+
+/// \brief orders the facts by peer first, so that everything one peer holds is one range
+/// TxInfo has no operator< of its own, it only comes with TxInfoCmp, so the tuple cannot be
+/// compared element by element
+struct PeerKnownSignatureCmp
+{
+    bool operator()(const PeerKnownSignatureKey& a, const PeerKnownSignatureKey& b) const
+    {
+        if (std::get<0>(a) != std::get<0>(b))
+            return std::get<0>(a) < std::get<0>(b);
+
+        message::TxInfoCmp tx_cmp;
+        if (tx_cmp(std::get<1>(a), std::get<1>(b)))
+            return true;
+        if (tx_cmp(std::get<1>(b), std::get<1>(a)))
+            return false;
+
+        return std::get<2>(a) < std::get<2>(b);
+    }
+};
+
+/// \brief the index above turned round by peer, so that one disconnection can drop every entry it
+/// holds. it mirrors the third element of TxSignatureMap and has to be kept in step with it
+using PeerKnownSignatureSet = std::set<PeerKnownSignatureKey, PeerKnownSignatureCmp>;
 
 struct TxItem
 {
@@ -57,11 +88,19 @@ struct TxItem
         encryption::pubkey_t pubkey {};
         if (encryption::recover_pubkey(tx_id, sig, &pubkey))
         {
-            signatures[sig] = std::make_tuple(feed_queue_idx, pubkey);
+            signatures[sig] = std::make_tuple(feed_queue_idx, pubkey, std::set<message::NodeId> {});
             signers.insert(pubkey);
             return true;
         }
         return false;
+    }
+
+    /// \brief the peers known to hold <sig>, empty when the signature itself is not here
+    const std::set<message::NodeId>& known_by(const encryption::signature_t& sig) const
+    {
+        static const std::set<message::NodeId> none;
+        auto iter = signatures.find(sig);
+        return iter == signatures.end() ? none : std::get<2>(iter->second);
     }
 
     bool is_signed_by(encryption::pubkey_t signer) const
@@ -116,6 +155,8 @@ struct TransactionCacheStatus
     std::uint64_t largest_index = 0;
     std::size_t size = 0;
     std::size_t pending_signatures = 0;
+    /// (peer, transaction, signature) entries in the peer index, the price of the seen sets
+    std::size_t peer_known_signatures = 0;
 };
 
 // in-memory transaction cache
@@ -139,7 +180,7 @@ public:
         if (iter2 == _pending_signatures.end())
             return true;
 
-        for (const auto& sig : iter2->second)
+        for (const auto& [sig, seen] : iter2->second)
         {
             assert (!iter->second->has_signature(sig));
             auto sig_feed_seq = add_sig_to_feed_queue(tx_info, sig);
@@ -147,7 +188,10 @@ public:
             if (!added)
             {
                 erase_sig_feed_item(sig_feed_seq);
+                continue;
             }
+            for (const auto& peer : seen)
+                mark_known(peer, tx_info, sig);
         }
 
         _pending_signatures.erase(iter2);
@@ -156,36 +200,55 @@ public:
 
 
     /// \brief merge signatures for already exist tx
-    /// if the transaction is not cached, add the signatures to _pending_signatures
-    size_t add_signatures(const message::TxInfo& tx_info, const message::SigSet& sigs, bool* tx_exists)
+    /// the signatures carry the peers known to hold them; when the transaction is not cached the
+    /// same pairs go to _pending_signatures and are replayed by add()
+    size_t add_signatures(const message::TxInfo& tx_info, const message::SigSeenMap& sigs, bool* tx_exists)
     {
         size_t add_cnt = 0;
         auto iter = _cache.find(tx_info);
         if (iter == _cache.end())
         {
-            _pending_signatures[tx_info].insert(sigs.begin(), sigs.end());
+            auto& pending = _pending_signatures[tx_info];
+            for (const auto& [sig, seen] : sigs)
+                pending[sig].insert(seen.begin(), seen.end());
             *tx_exists = false;
             return add_cnt;
         }
 
         auto& item = iter->second;
-        for (const auto& sig: sigs)
+        for (const auto& [sig, seen] : sigs)
         {
-            if (item->has_signature(sig))
-                continue;
-            auto sig_feed_index = add_sig_to_feed_queue(tx_info, sig);
-            bool added = item->add_signature(sig, sig_feed_index);
-            if (!added)
+            bool valid = item->has_signature(sig);
+            if (!valid)
             {
-                erase_sig_feed_item(sig_feed_index);
+                auto sig_feed_index = add_sig_to_feed_queue(tx_info, sig);
+                valid = item->add_signature(sig, sig_feed_index);
+                if (!valid)
+                {
+                    erase_sig_feed_item(sig_feed_index);
+                }
+                else
+                {
+                    ++add_cnt;
+                }
             }
-            else
+            // a signature we failed to recover gets no index entry
+            if (valid)
             {
-                ++add_cnt;
+                for (const auto& peer : seen)
+                    mark_known(peer, tx_info, sig);
             }
         }
         *tx_exists = true;
         return add_cnt;
+    }
+
+    size_t add_signatures(const message::TxInfo& tx_info, const message::SigSet& sigs, bool* tx_exists)
+    {
+        message::SigSeenMap seen_sigs;
+        for (const auto& sig : sigs)
+            seen_sigs[sig];
+        return add_signatures(tx_info, seen_sigs, tx_exists);
     }
 
     size_t add_signature(const message::TxInfo& tx_info, const encryption::signature_t& sig, bool* tx_exists)
@@ -211,6 +274,85 @@ public:
         }
 
         _pending_signatures.erase(_pending_signatures.begin(), _pending_signatures.lower_bound(tx_info));
+
+        // the peer index mirrors the per-signature sets dropped above, so the same range goes with it
+        auto fact_iter = _peer_known_signatures.begin();
+        while (fact_iter != _peer_known_signatures.end())
+        {
+            if (std::get<1>(*fact_iter).index <= applied_index)
+                fact_iter = _peer_known_signatures.erase(fact_iter);
+            else
+                ++fact_iter;
+        }
+    }
+
+    /// \brief the peers we believe hold <sig> of <tx_info>
+    const std::set<message::NodeId>& known_by(const message::TxInfo& tx_info, const encryption::signature_t& sig) const
+    {
+        static const std::set<message::NodeId> none;
+        auto iter = _cache.find(tx_info);
+        if (iter == _cache.end())
+            return none;
+        return iter->second->known_by(sig);
+    }
+
+    /// \brief whether we believe <peer> holds <sig> of <tx_info>
+    bool has_known(const message::NodeId& peer, const message::TxInfo& tx_info, const encryption::signature_t& sig) const
+    {
+        return _peer_known_signatures.contains(PeerKnownSignatureKey {peer, tx_info, sig});
+    }
+
+    /// \brief record that <peer> holds <sig> of <tx_info>, idempotent
+    void mark_known(const message::NodeId& peer, const message::TxInfo& tx_info, const encryption::signature_t& sig)
+    {
+        auto iter = _cache.find(tx_info);
+        if (iter == _cache.end())
+            return;
+
+        auto sig_iter = iter->second->signatures.find(sig);
+        if (sig_iter == iter->second->signatures.end())
+            return;
+
+        if (!_peer_known_signatures.emplace(peer, tx_info, sig).second)
+            return;
+
+        std::get<2>(sig_iter->second).insert(peer);
+    }
+
+    void mark_known(const message::NodeId& peer, const message::TxInfo& tx_info, const message::SigSet& sigs)
+    {
+        for (const auto& sig : sigs)
+            mark_known(peer, tx_info, sig);
+    }
+
+    void mark_known(const std::set<message::NodeId>& peers, const message::TxInfo& tx_info, const encryption::signature_t& sig)
+    {
+        for (const auto& peer : peers)
+            mark_known(peer, tx_info, sig);
+    }
+
+    /// \brief forget what <peer> holds, so that it is fed again once it comes back
+    void on_peer_disconnected(const message::NodeId& peer)
+    {
+        auto iter = _peer_known_signatures.lower_bound(PeerKnownSignatureKey {peer, {0, {}}, {}});
+        while (iter != _peer_known_signatures.end() && std::get<0>(*iter) == peer)
+        {
+            const auto& tx_info = std::get<1>(*iter);
+            const auto& sig = std::get<2>(*iter);
+            auto cache_iter = _cache.find(tx_info);
+            if (cache_iter != _cache.end())
+            {
+                auto sig_iter = cache_iter->second->signatures.find(sig);
+                if (sig_iter != cache_iter->second->signatures.end())
+                    std::get<2>(sig_iter->second).erase(peer);
+            }
+            iter = _peer_known_signatures.erase(iter);
+        }
+
+        // signatures still waiting for their transaction carry the same pairs
+        for (auto& [tx_info, sigs] : _pending_signatures)
+            for (auto& [sig, seen] : sigs)
+                seen.erase(peer);
     }
 
     const TxItemPtr get(const message::TxInfo& tx_info) const
@@ -280,6 +422,7 @@ public:
     {
         status->size = _cache.size();
         status->pending_signatures = _pending_signatures.size();
+        status->peer_known_signatures = _peer_known_signatures.size();
         status->smallest_index = _cache.empty()
             ? std::numeric_limits<std::uint64_t>::max() : _cache.begin()->first.index;
         status->largest_index = _cache.empty()
@@ -315,10 +458,9 @@ public:
     }
 
     void get_signatures_to_feed(
-        std::uint64_t* scanned_index,
-        const message::TxSigMap& sigs_they_advertised,
-        const message::TxSigMap& sigs_we_advertised,
+        const message::NodeId& peer,
         std::uint64_t peer_applied_index,
+        std::uint64_t* scanned_index,
         message::TxSigMap* sigs_to_feed,
         std::uint32_t max_cnt)
     {
@@ -330,26 +472,22 @@ public:
         while (max_cnt > 0 && iter != _signature_feed_queue.end())
         {
             auto& [tx_info, sig] = iter->second;
-            bool has_advertised = tx_info.index <= peer_applied_index;
-            if (!has_advertised)
-            {
-                auto iter2 = sigs_we_advertised.find(tx_info);
-                if (iter2 != sigs_we_advertised.end() && iter2->second.contains(sig))
-                    has_advertised = true;
-            }
-            if (!has_advertised)
-            {
-                auto iter2 = sigs_they_advertised.find(tx_info);
-                if (iter2 != sigs_they_advertised.end() && iter2->second.contains(sig))
-                    has_advertised = true;
-            }
-            if (!has_advertised)
-            {
-               (*sigs_to_feed)[tx_info].insert(sig);
-               max_cnt--;
-            }
             last_index_scanned = iter->first;
             iter++;
+
+            // the peer applied past this index, or we already know it holds the signature: either
+            // way there is nothing to hand over
+            if (tx_info.index <= peer_applied_index || has_known(peer, tx_info, sig))
+                continue;
+
+            auto cache_iter = _cache.find(tx_info);
+            if (cache_iter == _cache.end())
+                continue;
+
+            // the holders travel with the signature, so the set as it stands now is the message's
+            // seen set; the peers fed in this round are merged in by the caller
+            (*sigs_to_feed)[tx_info][sig] = cache_iter->second->known_by(sig);
+            max_cnt--;
         }
         *scanned_index = last_index_scanned;
     }
@@ -387,7 +525,8 @@ private:
 
 private:
     TxMap _cache;
-    std::map<message::TxInfo, message::SigSet, message::TxInfoCmp> _pending_signatures;
+    message::TxSigMap _pending_signatures;
+    PeerKnownSignatureSet _peer_known_signatures;
 
     std::map<std::uint64_t, TxAdvertiseQueueItem> _transaction_advertise_queue;
     std::map<std::uint64_t, SigFeedQueueItem> _signature_feed_queue;

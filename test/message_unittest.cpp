@@ -266,10 +266,10 @@ BOOST_AUTO_TEST_CASE(test_txsigmap_roundtrip_keeps_tx_order)
     // TxSigMap orders by TxInfoCmp, index first and tx_id second, and that order is
     // what goes on the wire: several txs at the same index have to survive both keys
     TxSigMap map;
-    map[make_tx_info(5, 0x02)].insert(make_signature(0x22));
-    map[make_tx_info(4, 0x09)].insert(make_signature(0x11));
-    map[make_tx_info(5, 0x01)].insert(make_signature(0x33));
-    map[make_tx_info(5, 0x01)].insert(make_signature(0x44));
+    map[make_tx_info(5, 0x02)][make_signature(0x22)];
+    map[make_tx_info(4, 0x09)][make_signature(0x11)];
+    map[make_tx_info(5, 0x01)][make_signature(0x33)];
+    map[make_tx_info(5, 0x01)][make_signature(0x44)];
 
     auto result = roundtrip(map);
     BOOST_REQUIRE_EQUAL(result.size(), 3u);
@@ -287,6 +287,24 @@ BOOST_AUTO_TEST_CASE(test_txsigmap_roundtrip_keeps_tx_order)
 
     BOOST_CHECK_EQUAL(result.at(make_tx_info(5, 0x01)).size(), 2u);
     BOOST_CHECK_EQUAL(result.at(make_tx_info(4, 0x09)).count(make_signature(0x11)), 1u);
+}
+
+BOOST_AUTO_TEST_CASE(test_txsigmap_roundtrip_keeps_seen_sets)
+{
+    // the peers that already hold a signature travel with it, so that a receiver does not
+    // feed it back to them; an empty set is a signature nobody has told us about
+    TxSigMap map;
+    map[make_tx_info(5, 0x01)][make_signature(0x11)] = {NodeId {0x01}, NodeId {0x02}};
+    map[make_tx_info(5, 0x01)][make_signature(0x22)];
+
+    const auto result = roundtrip(map);
+    BOOST_REQUIRE_EQUAL(result.size(), 1u);
+
+    const auto& sigs = result.at(make_tx_info(5, 0x01));
+    BOOST_REQUIRE_EQUAL(sigs.size(), 2u);
+    const std::set<NodeId> expected {NodeId {0x01}, NodeId {0x02}};
+    BOOST_CHECK(sigs.at(make_signature(0x11)) == expected);
+    BOOST_CHECK(sigs.at(make_signature(0x22)).empty());
 }
 
 BOOST_AUTO_TEST_SUITE_END()
@@ -1015,9 +1033,9 @@ BOOST_AUTO_TEST_CASE(test_transaction_with_sigs_roundtrip_with_and_without_body)
 
     TransactionMessage msg;
     msg.transactions.emplace(info_with_body, TransactionWithSigs {tx,
-        {make_signature(0x11), make_signature(0x22)}});
+        {{make_signature(0x11), {NodeId {0x01}}}, {make_signature(0x22), {}}}});
     msg.transactions.emplace(info_without_body, TransactionWithSigs {std::nullopt,
-        {make_signature(0x33)}});
+        {{make_signature(0x33), {}}}});
 
     const auto result = roundtrip(msg);
     BOOST_REQUIRE_EQUAL(result.transactions.size(), 2u);
@@ -1034,7 +1052,8 @@ BOOST_AUTO_TEST_CASE(test_transaction_with_sigs_roundtrip_with_and_without_body)
     BOOST_CHECK_EQUAL(decoded_user->expire_index, user.expire_index);
     BOOST_CHECK_EQUAL(decoded_user->encoded, user.encoded);
     BOOST_CHECK(std::holds_alternative<RaftOp>(first.transaction->operations[1]));
-    const SigSet expected_with_body {make_signature(0x11), make_signature(0x22)};
+    const SigSeenMap expected_with_body {
+        {make_signature(0x11), {NodeId {0x01}}}, {make_signature(0x22), {}}};
     BOOST_CHECK(first.signatures == expected_with_body);
 
     // a message that only carries signatures carries no body, and that absence is
@@ -1043,7 +1062,7 @@ BOOST_AUTO_TEST_CASE(test_transaction_with_sigs_roundtrip_with_and_without_body)
     BOOST_REQUIRE(second_iter != result.transactions.end());
     const auto& second = second_iter->second;
     BOOST_CHECK(!second.transaction.has_value());
-    const SigSet expected_without_body {make_signature(0x33)};
+    const SigSeenMap expected_without_body {{make_signature(0x33), {}}};
     BOOST_CHECK(second.signatures == expected_without_body);
 }
 
@@ -1472,8 +1491,8 @@ BOOST_AUTO_TEST_CASE(test_truncation_rejected_by_message_types)
     expect_every_prefix_rejected<SigSet>(sigs, "SigSet");
 
     TxSigMap sig_map;
-    sig_map[make_tx_info(5, 0x01)].insert(make_signature(0x11));
-    sig_map[make_tx_info(5, 0x02)].insert(make_signature(0x22));
+    sig_map[make_tx_info(5, 0x01)][make_signature(0x11)];
+    sig_map[make_tx_info(5, 0x02)][make_signature(0x22)];
     expect_every_prefix_rejected<TxSigMap>(sig_map, "TxSigMap");
 
     Transaction tx;
@@ -1485,7 +1504,9 @@ BOOST_AUTO_TEST_CASE(test_truncation_rejected_by_message_types)
 
     TransactionWithSigs tx_with_sigs;
     tx_with_sigs.transaction = tx;
-    tx_with_sigs.signatures = sigs;
+    for (const auto& sig : sigs)
+        tx_with_sigs.signatures[sig];
+    tx_with_sigs.signatures[make_signature(0x33)].insert(NodeId {0x01});
     expect_every_prefix_rejected<TransactionWithSigs>(tx_with_sigs, "TransactionWithSigs");
     tx_with_sigs.transaction.reset();
     expect_every_prefix_rejected<TransactionWithSigs>(tx_with_sigs, "TransactionWithSigs without body");

@@ -566,7 +566,10 @@ struct HashTxInfo
 using TxInfoSet = std::set<TxInfo, TxInfoCmp>;
 using TxInfoHashSet = std::unordered_set<TxInfo, HashTxInfo>;
 using SigSet = std::set<encryption::signature_t>;
-using TxSigMap = std::map<message::TxInfo, SigSet, message::TxInfoCmp>;
+// signatures of one transaction, each with the peers known to hold it. the set travels with the
+// signature so that a receiver does not feed it back to a peer that got it from somebody else
+using SigSeenMap = std::map<encryption::signature_t, std::set<NodeId>>;
+using TxSigMap = std::map<message::TxInfo, SigSeenMap, message::TxInfoCmp>;
 
 // transaction message contains a full transaction payload with some (maybe zero)
 // signatures for this transaction
@@ -619,7 +622,8 @@ struct RaftMessage
 struct TransactionWithSigs
 {
     std::optional<Transaction> transaction;
-    SigSet signatures;
+    // passing signatures with nodes who already known this signature, to avoid re-feed signature
+    SigSeenMap signatures;
 };
 
 struct TransactionMessage
