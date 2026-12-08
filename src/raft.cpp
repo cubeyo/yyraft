@@ -56,6 +56,14 @@ static std::optional<encryption::pubkey_t> get_heartbeat_signer(const message::L
     return signer;
 }
 
+// ErrCode::Success cannot travel through Result<void>'s (code, errno) constructor: it asserts the
+// code is not Success, while Success is exactly the answer "the operation landed". The success case
+// is therefore spelled as a default-constructed Result rather than as a code
+static Result<void> to_result(ErrCode code)
+{
+    return code == ErrCode::Success ? Result<void>{} : Result<void>{code};
+}
+
 } // namespace detail
 
 bool Node::on_raft_message_received(message::NodeId peer, const message::RaftMessage& msg)
@@ -211,6 +219,8 @@ bool Node::on_transaction_message_received(message::NodeId peer, const message::
     }
     if (new_sig_received)
     {
+        // the sig maybe leader's
+        trigger_process_transaction();
         trigger_feed();
     }
     if (new_tx_received)
@@ -336,6 +346,13 @@ void Node::register_peer(message::NodeId peer)
     LOG_INFO(sLogger)
         ("Event", "PeerRegistered")
         ("Peer", tool::hexlify(peer));
+
+    // a peer that just came up has not told us its applied index, and we have not told it ours:
+    // feed_signatures skips a peer whose applied index is still unknown, so a signature made right
+    // after the connection comes up would wait for the next keepalive tick before it can be handed
+    // over. one round now -- also a no-op while the state machine has no genesis yet -- is what
+    // starts the exchange at connect time instead of up to sync_status_with_peers_seconds later
+    trigger_keepalive();
 }
 
 void Node::unregister_peer(message::NodeId peer)
@@ -489,6 +506,9 @@ yyasio::Task<void> Node::run()
 
     _monitor_task = monitor_loop();
     _monitor_task.detach();
+
+    _cleanup_waiters_task = cleanup_timeout_waiters_loop();
+    _cleanup_waiters_task.detach();
     co_return;
 }
 
@@ -518,6 +538,7 @@ yyasio::Task<void> Node::stop()
         bool apply_transaction_stopped = _apply_transaction_task.is_finished();
         bool process_stopped = _process_task.is_finished();
         bool monitor_stopped = _monitor_task.is_finished();
+        bool cleanup_waiters_stopped = _cleanup_waiters_task.is_finished();
         bool segment_fetcher_stopped = _segment_fetcher == nullptr;
         if (keepalive_stopped &&
             advertise_stopped &&
@@ -527,6 +548,7 @@ yyasio::Task<void> Node::stop()
             apply_transaction_stopped &&
             process_stopped &&
             monitor_stopped &&
+            cleanup_waiters_stopped &&
             segment_fetcher_stopped)
             break;
 
@@ -540,6 +562,7 @@ yyasio::Task<void> Node::stop()
             ("ApplyTransactionStopped", apply_transaction_stopped)
             ("ProcessStopped", process_stopped)
             ("MonitorStopped", monitor_stopped)
+            ("CleanupWaitersStopped", cleanup_waiters_stopped)
             ("SegmentFetcherStopped", segment_fetcher_stopped);
         co_await yyasio::sleep(_scheduler, std::chrono::milliseconds(100));
     }
@@ -574,6 +597,10 @@ yyasio::Task<void> Node::stop()
 
     LOG_INFO(sLogger)("Event", "StoppingSubmitQueue")("Item", _submit_queue.size());
     drain_submit_queue(ErrCode::NotRunning);
+    LOG_INFO(sLogger)("Event", "StoppingApplyTxQueue")("Tx", _apply_tx_waiters.size());
+    // nothing applies a transaction from here on, so a waiter still parked would never be resumed
+    // and its frame never released: the queue is answered before the node gives the scheduler back
+    drain_apply_tx_queue(ErrCode::NotRunning);
     co_return;
 }
 
@@ -909,6 +936,37 @@ bool Node::is_witness() const
     return _state.get_witnesses()->contains(_pubkey);
 }
 
+yyasio::Task<Node::ProcessOpResult> Node::process_user_op(
+    std::uint32_t nonce, const std::string& encoded_op, std::uint64_t expire_index)
+{
+    message::UserOp op;
+    op.nonce = nonce;
+    op.expire_index = expire_index;
+    op.encoded = encoded_op;
+    ApplyTxEvent applied_event {_scheduler};
+    auto submitted = co_await submit_op(std::move(op), &applied_event);
+    if (!submitted.ok())
+    {
+        // the waiter is only ever registered by leader_build_transactions, so a submit that did not
+        // get that far leaves nothing behind to be answered
+        co_return {submitted.code(), submitted.err()};
+    }
+
+    // waiting here is bounded by raft.apply_tx_wait_timeout_seconds: past it the answer is
+    // ErrCode::Timeout, which says the outcome is unknown rather than that the op failed -- the
+    // transaction it was packed into may still be applied later
+    auto applied = co_await applied_event.wait();
+    if (!applied.ok())
+    {
+        LOG_ERROR(sLogger)
+            ("Event", "ApplyUserOpFailed")
+            ("Nonce", nonce)
+            ("ExpireIndex", expire_index)
+            ("Err", applied.err());
+    }
+    co_return applied;
+}
+
 yyasio::Task<Node::SubmitOpResult> Node::submit_user_op(
     std::uint32_t nonce, const std::string& encoded_op, std::uint64_t expire_index)
 {
@@ -978,7 +1036,7 @@ yyasio::Task<Node::SubmitOpResult> Node::switch_leader(const encryption::pubkey_
     co_return co_await submit_op(std::move(op));
 }
 
-yyasio::Task<Node::SubmitOpResult> Node::submit_op(message::Transaction::op_type&& op)
+yyasio::Task<Node::SubmitOpResult> Node::submit_op(message::Transaction::op_type&& op, ApplyTxEvent* applied_event)
 {
     if (!_state.is_initialized())
     {
@@ -1005,11 +1063,11 @@ yyasio::Task<Node::SubmitOpResult> Node::submit_op(message::Transaction::op_type
     // the event lives on this frame and the waiter is resumed from the scheduler's wakeup
     // queue, so the frame has to outlive the set() that hands it over: it does, because nothing
     // between here and co_await frees it
-    SubmitOpQueuedEvent event{_scheduler};
-    auto item = std::make_unique<SubmitItem>(std::move(op), &event);
+    SubmitOpQueuedEvent submit_event{_scheduler};
+    auto item = std::make_unique<SubmitItem>(std::move(op), &submit_event, applied_event);
     _submit_queue.push_back(std::move(item));
     trigger_process_transaction();
-    auto res = co_await event.wait();
+    auto res = co_await submit_event.wait();
     if (!res.ok())
     {
         LOG_ERROR(sLogger) ("Event", "SubmitOpFailed") ("Err", res.err());
@@ -1024,6 +1082,85 @@ void Node::drain_submit_queue(ErrCode err)
         item->enqueued_event->set(err);
     }
     _submit_queue.clear();
+}
+
+void Node::drain_apply_tx_queue(ErrCode err)
+{
+    const auto result = detail::to_result(err);
+    for (auto& [tx_info, waiters] : _apply_tx_waiters)
+    {
+        for (auto* event : std::get<1>(waiters))
+            event->set(result);
+    }
+    _apply_tx_waiters.clear();
+}
+
+void Node::on_transaction_applied(const message::Transaction& tx, bool landed)
+{
+    if (_apply_tx_waiters.empty())
+        return;
+
+    auto tx_id = tool::get_tx_id(tx);
+    while (!_apply_tx_waiters.empty())
+    {
+        const auto& [waited_tx_info, waiters] = *_apply_tx_waiters.begin();
+        if (waited_tx_info.index > tx.index)
+            break;
+
+        ErrCode err = landed ? ErrCode::Success : ErrCode::Failed;
+
+        if (waited_tx_info.index < tx.index)
+        {
+            err = ErrCode::Timeout;
+        }
+        else if (waited_tx_info.tx_id != tx_id)
+        {
+            err = ErrCode::NotApplied;
+        }
+
+        for (auto* event : std::get<1>(waiters))
+            event->set(detail::to_result(err));
+
+        _apply_tx_waiters.erase(_apply_tx_waiters.begin());
+    }
+}
+
+void Node::cleanup_timeout_waiters()
+{
+    if (_apply_tx_waiters.empty())
+        return;
+
+    const auto deadline = std::chrono::steady_clock::now()
+        - std::chrono::seconds(_config.raft.apply_tx_wait_timeout_seconds);
+
+    // the waiters are appended in index order and the map is ordered by (index, tx_id), so the head
+    // holds the oldest wait and the first entry still inside the window ends the scan. A second
+    // transaction id under the same index (the index rebuilt after losing the leadership) does not
+    // order against its sibling by time, so such an entry can be answered one timeout later than it
+    // should have been -- the answer is Timeout either way, so nothing is decided wrongly
+    std::size_t timed_out = 0;
+    for (auto iter = _apply_tx_waiters.begin(); iter != _apply_tx_waiters.end();)
+    {
+        if (std::get<0>(iter->second) >= deadline)
+            break;
+
+        for (auto* event : std::get<1>(iter->second))
+        {
+            event->set(detail::to_result(ErrCode::Timeout));
+            ++timed_out;
+        }
+        iter = _apply_tx_waiters.erase(iter);
+    }
+
+    if (timed_out != 0)
+    {
+        LOG_WARNING(sLogger)
+            ("Event", "ApplyTxWaitersTimedOut")
+            ("Count", timed_out)
+            ("Remaining", _apply_tx_waiters.size())
+            ("AppliedIndex", _state.is_initialized() ? _state.index() : 0)
+            ("TimeoutSeconds", _config.raft.apply_tx_wait_timeout_seconds);
+    }
 }
 
 void Node::resign_cache(TransactionCache* cache)
@@ -1074,7 +1211,9 @@ void Node::leader_build_transactions(std::uint64_t index)
         const auto count_pos = pack_stream.tellp();
         message::pack(pack_stream, static_cast<std::uint32_t>(0));
 
-        std::vector<SubmitOpQueuedEvent*> events;
+        std::vector<SubmitOpQueuedEvent*> submitted_events;
+        std::vector<ApplyTxEvent*> applied_events;
+
         std::streamoff packed_end = pack_stream.tellp();
         while (!_submit_queue.empty())
         {
@@ -1112,7 +1251,13 @@ void Node::leader_build_transactions(std::uint64_t index)
             auto item = std::move(_submit_queue.front());
             _submit_queue.pop_front();
             tx.operations.push_back(std::move(item->op));
-            events.push_back(item->enqueued_event);
+
+            submitted_events.push_back(item->enqueued_event);
+            
+            if (item->applied_event)
+            {
+                applied_events.push_back(item->applied_event);
+            }
 
             if (std::holds_alternative<message::RaftOp>(*tx.operations.rbegin()))
             {
@@ -1133,10 +1278,27 @@ void Node::leader_build_transactions(std::uint64_t index)
         // the id handed to the waiting handlers comes off the bytes just packed, which is exactly
         // what pack(tx) writes. the cache entry derives its own copy, and does the same work
         const auto tx_id = encryption::sha256(packed);
+        message::TxInfo tx_info {index, tx_id};
+    
         _cache.add(tx);
-        for (std::size_t op_idx = 0; op_idx < events.size(); op_idx++)
+        for (std::size_t op_idx = 0; op_idx < submitted_events.size(); op_idx++)
         {
-            events[op_idx]->set(OpInfo {index, tx_id, static_cast<std::uint32_t>(op_idx)});
+            submitted_events[op_idx]->set(OpInfo {index, tx_id, static_cast<std::uint32_t>(op_idx)});
+        }
+        // the wait starts when the operation leaves the submit queue, and the first operation to
+        // join a transaction sets the deadline the rest of them share. try_emplace rather than
+        // operator[] on purpose: a default-constructed time_point is the epoch, which the cleanup
+        // loop would read as a wait that expired long ago
+        const auto registered_at = std::chrono::steady_clock::now();
+        for (auto* applied_event : applied_events)
+        {
+            // the operations packed into one transaction share a single entry: the transaction is
+            // answered once, so its waiters are appended to whatever the entry already holds. an
+            // entry for this tx_info already exists whenever the transaction carries more than one
+            // operation of this caller
+            auto iter = _apply_tx_waiters.try_emplace(
+                tx_info, registered_at, std::deque<ApplyTxEvent*>{});
+            std::get<1>(iter.first->second).push_back(applied_event);
         }
         index++;
     }
@@ -2101,6 +2263,13 @@ std::uint64_t Node::neighbors_smallest_available_index() const
             continue;
         if (status->smallest_segment_index == message::RaftMessage::kInvalidIndex)
             continue;
+        // a peer whose window does not reach past our journal has nothing to hand over: it can
+        // neither feed us a record we lack nor offer a segment newer than the one we hold, so it
+        // must not hold the fetch back. two nodes that meet while both are still at the genesis
+        // are the case this keeps apart: each would otherwise take the other's empty window for
+        // the reason not to fetch, and neither of them would ever start
+        if (status->largest_segment_index <= _segment_manager.largest_journal_index())
+            continue;
         neighbours_smallest_index = std::min(neighbours_smallest_index, status->smallest_segment_index);
     }
     return neighbours_smallest_index;
@@ -2196,7 +2365,8 @@ yyasio::Task<size_t> Node::try_apply_transaction()
                 ("Event", "ApplyTransaction")
                 ("Tx", tool::tx_to_str(*tx));
             const encryption::pubkey_t leader_before = _state.leader();
-            co_await _state.apply(*tx, _scheduler);
+            bool landed = co_await _state.apply(*tx, _scheduler);
+            on_transaction_applied(*tx, landed);
             if (_state.leader() != leader_before)
                 _leader_hb_arrival_ts = std::chrono::steady_clock::now();
         }
@@ -2269,6 +2439,22 @@ yyasio::Task<void> Node::apply_transaction_loop()
         co_await _apply_transaction_loop_event.wait_until(std::chrono::seconds(1));
         ++_counters.apply_rounds;
         co_await do_apply_transaction();
+    }
+}
+
+yyasio::Task<void> Node::cleanup_timeout_waiters_loop()
+{
+    // one second is the granularity a waiter can overshoot its configured timeout by. The scan is
+    // O(expired) and the map is empty in the ordinary case, so a finer tick buys nothing while the
+    // empty rounds would cost a scheduler wakeup each
+    while (_is_running)
+    {
+        co_await yyasio::sleep(_scheduler, std::chrono::seconds(1));
+        // the wait hands the frame back to the scheduler for up to a tick, so _is_running has to be
+        // read again: a stop() that landed in between must not leave one more round of work behind
+        if (!_is_running)
+            co_return;
+        cleanup_timeout_waiters();
     }
 }
 

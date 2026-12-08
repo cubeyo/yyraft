@@ -16,8 +16,11 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <filesystem>
+#include <fstream>
 #include <future>
+#include <initializer_list>
 #include <map>
 #include <memory>
 #include <ostream>
@@ -1259,6 +1262,15 @@ public:
         return _nodes.at(node_id)->_config.http.sock_file;
     }
 
+    // the file the node's own thread writes its log lines to: the sink is bound to the thread, so
+    // one node's lines stay out of its peers', and the file is the only record of which path the
+    // node took. the logger flushes behind the writes every 20ms, so a running node's file trails
+    // it by a tick and is complete only once the thread has been joined
+    std::string log_file(const message::NodeId& node_id) const
+    {
+        return _nodes.at(node_id)->_config.raft.data_dir + ".log";
+    }
+
     // the public key a planned node's identity stands for: the only way to name a node that is in a
     // genesis but was never started, and therefore has no status to ask
     std::string planned_pubkey(const message::NodeId& node_id) const
@@ -2474,6 +2486,318 @@ void run_newcomer_fetches_segment(const TopologyCase& topology)
 BOOST_DATA_TEST_CASE(test_newcomer_fetches_segment, topologies_for(5), topology)
 {
     run_newcomer_fetches_segment(topology);
+}
+
+// days since 1970-01-01 of a proleptic Gregorian date, days_from_civil from Howard Hinnant's
+// calendar arithmetic: spelled out here so the log stamps can be ordered without reaching for
+// timegm, which is an extension the C library may or may not declare
+std::int64_t days_from_civil(std::int64_t year, std::int64_t month, std::int64_t day)
+{
+    year -= month <= 2;
+    const std::int64_t era = (year >= 0 ? year : year - 399) / 400;
+    const std::int64_t year_of_era = year - era * 400;
+    const std::int64_t day_of_year = (153 * (month + (month > 2 ? -3 : 9)) + 2) / 5 + day - 1;
+    const std::int64_t day_of_era =
+        year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    return era * 146097 + day_of_era - 719468;
+}
+
+// the moment a log line was written, in nanoseconds since the epoch, or -1 for a line that does not
+// open with the stamp the file sink puts on every line: [YYYY-MM-DD HH:MM:SS.nnnnnnnnn]. two nodes
+// log to two files, so the order their lines carry is the only way to tell which of them went first
+std::int64_t log_instant(const std::string& line)
+{
+    if (line.size() < 31 || line[0] != '[' || line[20] != '.' || line[30] != ']')
+        return -1;
+
+    const auto field = [&line](std::size_t offset, std::size_t count) -> std::int64_t {
+        std::int64_t value = 0;
+        for (std::size_t i = 0; i < count; ++i)
+        {
+            const char c = line[offset + i];
+            if (c < '0' || c > '9')
+                return -1;
+            value = value * 10 + (c - '0');
+        }
+        return value;
+    };
+
+    const std::int64_t year = field(1, 4);
+    const std::int64_t month = field(6, 2);
+    const std::int64_t day = field(9, 2);
+    const std::int64_t hour = field(12, 2);
+    const std::int64_t minute = field(15, 2);
+    const std::int64_t second = field(18, 2);
+    const std::int64_t nanos = field(21, 9);
+    if (year < 1970 || month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59
+        || second > 60 || nanos < 0)
+        return -1;
+
+    const std::int64_t days = days_from_civil(year, month, day);
+    return (days * 86400 + hour * 3600 + minute * 60 + second) * 1000000000 + nanos;
+}
+
+// the lines a node wrote to <path>, or none when there is no file: only complete once the node's
+// thread has been joined, because the sink flushes behind the writes
+std::vector<std::string> read_log(const std::string& path)
+{
+    std::vector<std::string> lines;
+    std::ifstream input(path);
+    std::string line;
+    while (std::getline(input, line))
+        lines.push_back(line);
+    return lines;
+}
+
+// the first line of <lines> carrying every one of <parts>, or null when no line carries them all
+const std::string* find_log_line(const std::vector<std::string>& lines,
+                                 std::initializer_list<std::string> parts)
+{
+    for (const std::string& line : lines)
+    {
+        bool carries_all = true;
+        for (const std::string& part : parts)
+        {
+            if (line.find(part) == std::string::npos)
+            {
+                carries_all = false;
+                break;
+            }
+        }
+        if (carries_all)
+            return &line;
+    }
+    return nullptr;
+}
+
+// the pair of newcomers test_newcomer_fetches_segment boots at once, wired so that only one of them
+// reaches the group: n1 -- <middle> below -- has the group node that has caught up beside it, n2 --
+// <tail> -- has n1 and nothing else. the gate that starts a fetch takes the smallest index over the
+// live neighbours, and a node still at the genesis advertises the same empty window n1 does: letting
+// it into that minimum lets the tail, which has no source at all, veto the one node that can fetch.
+// the tail's only source being that node, neither of them moves again -- which is what happens under
+// the linear shape, where the tail has no second path to fall back on. the order is what this case
+// pins down: n1 fetches, n2 follows once n1 holds the segment, and n2 starts no fetch before that
+BOOST_AUTO_TEST_CASE(test_linear_chain_tail_starts_no_fetch_before_its_source)
+{
+    MockCluster cluster;
+
+    const message::NodeId leader = cluster.plan_node();
+    const message::NodeId witness1 = cluster.plan_node();
+    const message::NodeId witness2 = cluster.plan_node();
+    // n1: wired to witness2 and the tail. n2: wired to n1 and to nothing else
+    const message::NodeId middle = cluster.plan_node(false);
+    const message::NodeId tail = cluster.plan_node(false);
+    const std::vector<message::NodeId> group {leader, witness1, witness2};
+    const std::vector<message::NodeId> node_ids {leader, witness1, witness2, middle, tail};
+
+    // two segments' worth of records close the genesis segment, and one segment stays in the window
+    // a peer can be fed from: what is left is the segment the snapshot at 5 opened, and the records
+    // a node at the genesis is missing are below it -- in no window at all
+    constexpr std::uint32_t segment_gap = 5;
+    constexpr std::uint64_t missed_ops = 2 * static_cast<std::uint64_t>(segment_gap);
+    constexpr std::uint64_t expire_index = 1000;
+    for (const message::NodeId& node : node_ids)
+    {
+        Config* config = cluster.planned_config(node);
+        config->raft.segment_gap = segment_gap;
+        config->raft.segment_preserve_count = 1;
+        // one live neighbour is enough to start a fetch: the tail has exactly one, and how many it
+        // has is not what keeps it from fetching -- having no source is
+        config->raft.segment_fetch_trigger_peer_count = 1;
+    }
+
+    cluster.start_node(leader, true);
+    BOOST_REQUIRE_MESSAGE(cluster.wait_for_initialized(leader, 5000),
+        "the state machine of the leader never loaded the genesis");
+
+    cluster.connect_topology(Topology::full_mesh, group);
+
+    cluster.start_node(witness1, false);
+    cluster.start_node(witness2, false);
+
+    for (const message::NodeId& node : group)
+        BOOST_REQUIRE_MESSAGE(cluster.wait_for_initialized(node, 5000),
+            "the state machine of node " << tool::hexlify(node) << " never initialized");
+
+    {
+        const std::string missing_group_peer =
+            cluster.missing_topology_peer(Topology::full_mesh, group, 5000);
+        BOOST_REQUIRE_MESSAGE(missing_group_peer.empty(),
+            "the pair " << missing_group_peer << " never registered each other");
+    }
+
+    // the log the newcomers never see: one at a time, each waiting for the leader to record it
+    for (std::uint64_t i = 1; i <= missed_ops; ++i)
+    {
+        const std::string payload = "op-" + std::to_string(i);
+        const nlohmann::json recorded =
+            cluster.submit_op(leader, static_cast<std::uint32_t>(i), payload, expire_index);
+        BOOST_REQUIRE_MESSAGE(recorded.value("status", "") == "ok",
+            "operation " << i << " was refused: " << recorded.dump());
+        BOOST_REQUIRE_MESSAGE(recorded["data"]["index"].get<std::uint64_t>() == i,
+            "operation " << i << " took index " << recorded["data"]["index"]
+            << " instead of " << i);
+        BOOST_REQUIRE_MESSAGE(cluster.wait_for_submit_index(leader, i + 1, 5000),
+            "the leader never recorded operation " << i);
+    }
+
+    for (const message::NodeId& node : group)
+        BOOST_REQUIRE_MESSAGE(cluster.wait_for_applied_index(node, missed_ops, 60000),
+            "node " << tool::hexlify(node) << " never applied through index " << missed_ops
+            << ": " << cluster.get_status(node).dump());
+
+    // the window the newcomers are up against: the one segment the snapshot closed, nothing below it
+    for (const message::NodeId& node : group)
+    {
+        const nlohmann::json status = cluster.get_status(node);
+        BOOST_REQUIRE_MESSAGE(status.contains("segments") && status["segments"].contains("segments"),
+            "node " << tool::hexlify(node) << " reported no segments at all: " << status.dump());
+        const nlohmann::json& segments = status["segments"]["segments"];
+        BOOST_REQUIRE_MESSAGE(segments.is_array() && segments.size() == 1
+                && segments[0].value("index", std::uint64_t { 0 }) == segment_gap,
+            "node " << tool::hexlify(node) << " holds " << segments.dump()
+            << " instead of the single segment at " << segment_gap);
+    }
+
+    // the group's own edges are already carrying traffic; these three are the shape this case is
+    // about -- witness2 reaches middle, middle reaches both, and tail reaches nothing but middle
+    cluster.connect_node(witness2, middle);
+    cluster.connect_node(middle, witness2);
+    cluster.connect_node(middle, tail);
+    cluster.connect_node(tail, middle);
+
+    cluster.start_node(middle, false);
+    cluster.start_node(tail, false);
+
+    BOOST_REQUIRE_MESSAGE(cluster.wait_for_peer(middle, witness2, 5000),
+        "the middle newcomer never made a peer of the group node beside it");
+    BOOST_REQUIRE_MESSAGE(cluster.wait_for_peer(witness2, middle, 5000),
+        "the group node never made a peer of the middle newcomer");
+    BOOST_REQUIRE_MESSAGE(cluster.wait_for_peer(middle, tail, 5000),
+        "the middle newcomer never made a peer of the tail");
+    BOOST_REQUIRE_MESSAGE(cluster.wait_for_peer(tail, middle, 5000),
+        "the tail never made a peer of the middle newcomer");
+
+    const auto holds_segment = [&cluster, segment_gap](const message::NodeId& node) {
+        const nlohmann::json status = cluster.get_status(node);
+        if (!status.contains("segments") || !status["segments"].contains("segments")
+            || !status["segments"]["segments"].is_array())
+            return false;
+        for (const auto& segment : status["segments"]["segments"])
+            if (segment.value("index", std::uint64_t { 0 }) == segment_gap)
+                return true;
+        return false;
+    };
+
+    // the segment has to land in the middle node's window: it is the only one of the two with a
+    // source, and a fetch that has not happened within the budget left the chain stuck, which is
+    // what the gate did while it counted the tail's empty window as a reason not to fetch
+    const auto fetch_started = std::chrono::steady_clock::now();
+    constexpr std::uint64_t kMiddleFetchBudgetMs = 30000;
+    std::uint64_t middle_elapsed_ms = 0;
+    bool middle_holds_segment = false;
+    while (true)
+    {
+        middle_elapsed_ms = static_cast<std::uint64_t>(std::chrono::duration_cast<
+            std::chrono::milliseconds>(std::chrono::steady_clock::now() - fetch_started).count());
+        if (holds_segment(middle))
+        {
+            middle_holds_segment = true;
+            break;
+        }
+        if (middle_elapsed_ms >= kMiddleFetchBudgetMs)
+            break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+
+    BOOST_REQUIRE_MESSAGE(middle_holds_segment,
+        "the middle newcomer held no segment at " << segment_gap << " after " << middle_elapsed_ms
+        << "ms while the group node beside it had applied through " << missed_ops << ": "
+        << cluster.get_status(middle).dump());
+
+    // nothing the tail could have fetched from yet: a segment in its window at this point would have
+    // come from a peer that had nothing to hand over
+    BOOST_REQUIRE_MESSAGE(!holds_segment(tail),
+        "the tail newcomer held the segment at " << segment_gap
+        << " before its only peer did: " << cluster.get_status(tail).dump());
+
+    BOOST_REQUIRE_MESSAGE(cluster.wait_for_applied_index(tail, missed_ops, 60000),
+        "the tail newcomer never caught up to index " << missed_ops
+        << " after its only peer did: " << cluster.get_status(tail).dump());
+    BOOST_REQUIRE_MESSAGE(holds_segment(tail),
+        "the tail newcomer caught up without the segment at " << segment_gap
+        << " in its window: " << cluster.get_status(tail).dump());
+
+    // the paths and their order are in the logs, which are read once the node threads are down and
+    // their sinks have flushed
+    cluster.stop();
+
+    const std::string installed_marker = ", Index:" + std::to_string(segment_gap);
+    const std::vector<std::string> middle_log = read_log(cluster.log_file(middle));
+    const std::vector<std::string> tail_log = read_log(cluster.log_file(tail));
+
+    // n1 reached the segment through the catch-up gate -- not as a node holding no segment at all --
+    // and took it from the group node beside it
+    const std::string* middle_fetch =
+        find_log_line(middle_log, {"Event:FetchSegmentToCatchupJournalIndex"});
+    BOOST_REQUIRE_MESSAGE(middle_fetch != nullptr,
+        "the middle newcomer installed the segment without going through the catch-up gate");
+    BOOST_REQUIRE_MESSAGE(
+        find_log_line(middle_log, {"Event:FetchSegmentForEmptySegmentManager"}) == nullptr,
+        "the middle newcomer fetched as if its window were empty");
+    BOOST_REQUIRE_MESSAGE(
+        find_log_line(middle_log, {"Event:SelectedPeerToFetchSegment",
+            "Peer:" + tool::hexlify(witness2)}) != nullptr,
+        "the middle newcomer did not take the segment from the caught-up group node "
+        << tool::hexlify(witness2));
+
+    const std::string* middle_installed =
+        find_log_line(middle_log, {"Event:SegmentInstalled", installed_marker});
+    BOOST_REQUIRE_MESSAGE(middle_installed != nullptr,
+        "the middle newcomer never logged the segment at " << segment_gap << " as installed");
+    const std::int64_t installed_at = log_instant(*middle_installed);
+    BOOST_REQUIRE_MESSAGE(installed_at > 0,
+        "the install line carries no timestamp to order the two fetches by: " << *middle_installed);
+
+    // the whole catch-up of n1, from the gate opening to the segment being in its window, is one
+    // fetch: the two stamps it left behind are what says how long it took
+    const std::int64_t fetch_at = log_instant(*middle_fetch);
+    BOOST_REQUIRE_MESSAGE(fetch_at > 0,
+        "the catch-up line of the middle newcomer carries no timestamp: " << *middle_fetch);
+    BOOST_REQUIRE_MESSAGE(fetch_at <= installed_at,
+        "the middle newcomer installed the segment before it started the fetch: " << *middle_fetch);
+    const std::int64_t fetch_budget_ns = static_cast<std::int64_t>(kMiddleFetchBudgetMs) * 1000000;
+    BOOST_REQUIRE_MESSAGE(installed_at - fetch_at <= fetch_budget_ns,
+        "the fetch of the middle newcomer took " << (installed_at - fetch_at) / 1000000
+        << "ms from the gate to the segment in its window");
+
+    // n2 may start a fetch only after n1 holds the segment: anything it started earlier would have
+    // been a fetch with no source behind it, the mistake this shape exists to catch
+    for (const std::string& line : tail_log)
+    {
+        const bool starts_a_fetch =
+            line.find("Event:FetchSegmentToCatchupJournalIndex") != std::string::npos
+            || line.find("Event:FetchSegmentForEmptySegmentManager") != std::string::npos
+            || line.find("Event:StartFetchSegment") != std::string::npos
+            || line.find("Event:SelectedPeerToFetchSegment") != std::string::npos;
+        if (!starts_a_fetch)
+            continue;
+
+        const std::int64_t started_at = log_instant(line);
+        BOOST_REQUIRE_MESSAGE(started_at > 0,
+            "a fetch line of the tail carries no timestamp: " << line);
+        BOOST_REQUIRE_MESSAGE(started_at > installed_at,
+            "the tail newcomer started a fetch " << (installed_at - started_at) / 1000000
+            << "ms before its only source held the segment: " << line);
+    }
+
+    BOOST_REQUIRE_MESSAGE(find_log_line(tail_log, {"Event:FetchSegmentToCatchupJournalIndex"}) != nullptr,
+        "the tail newcomer never went through the catch-up gate");
+    BOOST_REQUIRE_MESSAGE(
+        find_log_line(tail_log, {"Event:SelectedPeerToFetchSegment",
+            "Peer:" + tool::hexlify(middle)}) != nullptr,
+        "the tail newcomer did not take the segment from the only peer that had it");
 }
 
 // a witness taken off its ring comes back to a log it did not write while it was away: the records

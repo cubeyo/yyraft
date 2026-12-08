@@ -102,6 +102,9 @@ inline std::ostream& operator<<(std::ostream& os, ErrCode err)
     case ErrCode::UserError: return os << "UserError";
     case ErrCode::Busy: return os << "Busy";
     case ErrCode::NotRunning: return os << "NotRunning";
+    case ErrCode::Timeout: return os << "Timeout";
+    case ErrCode::NotApplied: return os << "NotApplied";
+    case ErrCode::Failed: return os << "Failed";
     }
     return os << "unknown";
 }

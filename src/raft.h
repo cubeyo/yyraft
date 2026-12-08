@@ -528,7 +528,15 @@ public:
         std::uint32_t op_index;
     };
 
+    using ProcessOpResult = Result<void>;
+    // submit and wait for apply
+    yyasio::Task<ProcessOpResult> process_user_op(std::uint32_t nonce,
+        const std::string& encoded_op,
+        std::uint64_t expire_index);
+
     using SubmitOpResult = Result<OpInfo>;
+    // submit and return immediately with packed transaction information
+    // not waiting for apply
     yyasio::Task<SubmitOpResult> submit_user_op(
         std::uint32_t nonce,
         const std::string& encoded_op,
@@ -603,6 +611,12 @@ private:
     yyasio::Task<size_t> sign_pending_transactions(std::uint64_t index, bool is_leader,
         encryption::pubkey_t leader_pubkey, encryption::pubkey_t next_leader);
     void leader_build_transactions(std::uint64_t index);
+    
+    // answers waiters whose transaction has not been applied within the configured timeout, so a
+    // caller parked in process_user_op cannot stay parked for the life of the process
+    yyasio::Task<void> _cleanup_waiters_task;
+    yyasio::Task<void> cleanup_timeout_waiters_loop();
+    void cleanup_timeout_waiters();
 
     yyasio::Task<void> _monitor_task;
     yyasio::Task<void> monitor_loop();
@@ -624,14 +638,23 @@ private:
 
     /// Datastructures for submitting operations when node is leader
     using SubmitOpQueuedEvent = yyasio::Event<SubmitOpResult>;
+    using ApplyTxEvent = yyasio::Event<Result<void>>;
     struct SubmitItem
     {
         message::Transaction::op_type op;
         SubmitOpQueuedEvent* enqueued_event;
+        ApplyTxEvent* applied_event = nullptr;
     };
     std::deque<std::unique_ptr<SubmitItem>> _submit_queue;
-    yyasio::Task<SubmitOpResult> submit_op(message::Transaction::op_type&& op);
+    std::map<message::TxInfo, 
+        std::tuple<std::chrono::steady_clock::time_point, std::deque<ApplyTxEvent*>>,
+        message::TxInfoCmp> _apply_tx_waiters;
+
+    yyasio::Task<SubmitOpResult> submit_op(message::Transaction::op_type&& op, ApplyTxEvent* applied_event = nullptr);
     void drain_submit_queue(ErrCode err);
+    void drain_apply_tx_queue(ErrCode err);
+    void on_transaction_applied(const message::Transaction& tx_info, bool landed);
+
     /// \brief sign every transaction <cache> holds, the votes a restored journal stands for
     void resign_cache(TransactionCache* cache);
     bool sign_heartbeat(message::LeaderHeartbeat* msg);

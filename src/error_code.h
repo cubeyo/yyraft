@@ -34,7 +34,13 @@ enum class ErrCode : std::uint8_t
     /// error when system busy
     Busy,
     /// error when not running
-    NotRunning
+    NotRunning,
+    /// apply transaction timeout
+    Timeout,
+    /// the transaction not applied as expected
+    NotApplied,
+    /// process transaction failed to apply
+    Failed
 };
 
 /// \brief either the value a call produced, or the reason it produced none

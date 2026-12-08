@@ -97,3 +97,4 @@ endif()
 
 add_subdirectory(demo)
 add_subdirectory(tools)
+add_subdirectory(benchmark)

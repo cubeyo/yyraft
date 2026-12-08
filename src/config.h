@@ -72,6 +72,12 @@ struct Config
         std::uint32_t sync_status_with_peers_seconds = 15;
 
         std::uint32_t submit_queue_max_size = 1000;
+
+        // how long a submitted user operation may wait for its transaction to be applied before the
+        // waiting caller is answered with ErrCode::Timeout. Nothing is cancelled by it: the
+        // transaction may still land afterwards, so a Timeout means the outcome is unknown, not
+        // that the operation failed
+        std::uint32_t apply_tx_wait_timeout_seconds = 30;
     } raft;
 
     struct
