@@ -1,0 +1,72 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="520" viewBox="0 0 880 520" font-family="Georgia, Times New Roman, serif">
+<rect x="0" y="0" width="880" height="520" fill="#fdfdfb"/>
+<text x="90" y="28" font-size="19" fill="#1b1b1b">7 nodes: end-to-end latency vs concurrency</text>
+<text x="90" y="46" font-size="12.5" fill="#666">Each line is one statistic; latency = from submit to the op being applied</text>
+<line x1="90" y1="446.0" x2="670" y2="446.0" stroke="#e2e0da" stroke-width="1"/>
+<text x="78" y="450.0" font-size="12" fill="#555" text-anchor="end">0</text>
+<line x1="90" y1="353.1" x2="670" y2="353.1" stroke="#e2e0da" stroke-width="1" stroke-dasharray="3 4"/>
+<text x="78" y="357.1" font-size="12" fill="#555" text-anchor="end">20.00</text>
+<line x1="90" y1="260.2" x2="670" y2="260.2" stroke="#e2e0da" stroke-width="1" stroke-dasharray="3 4"/>
+<text x="78" y="264.2" font-size="12" fill="#555" text-anchor="end">40.00</text>
+<line x1="90" y1="167.3" x2="670" y2="167.3" stroke="#e2e0da" stroke-width="1" stroke-dasharray="3 4"/>
+<text x="78" y="171.3" font-size="12" fill="#555" text-anchor="end">60.00</text>
+<line x1="90" y1="74.4" x2="670" y2="74.4" stroke="#e2e0da" stroke-width="1" stroke-dasharray="3 4"/>
+<text x="78" y="78.4" font-size="12" fill="#555" text-anchor="end">80.00</text>
+<line x1="90.0" y1="446" x2="90.0" y2="451" stroke="#8a8a80" stroke-width="1"/>
+<text x="90.0" y="467" font-size="12" fill="#555" text-anchor="middle">1</text>
+<line x1="113.4" y1="446" x2="113.4" y2="451" stroke="#8a8a80" stroke-width="1"/>
+<text x="113.4" y="467" font-size="12" fill="#555" text-anchor="middle">5</text>
+<line x1="142.7" y1="446" x2="142.7" y2="451" stroke="#8a8a80" stroke-width="1"/>
+<text x="142.7" y="467" font-size="12" fill="#555" text-anchor="middle">10</text>
+<line x1="201.3" y1="446" x2="201.3" y2="451" stroke="#8a8a80" stroke-width="1"/>
+<text x="201.3" y="467" font-size="12" fill="#555" text-anchor="middle">20</text>
+<line x1="377.1" y1="446" x2="377.1" y2="451" stroke="#8a8a80" stroke-width="1"/>
+<text x="377.1" y="467" font-size="12" fill="#555" text-anchor="middle">50</text>
+<line x1="670.0" y1="446" x2="670.0" y2="451" stroke="#8a8a80" stroke-width="1"/>
+<text x="670.0" y="467" font-size="12" fill="#555" text-anchor="middle">100</text>
+<line x1="90" y1="446" x2="670" y2="446" stroke="#4a4a44" stroke-width="1.2"/>
+<line x1="90" y1="56" x2="90" y2="446" stroke="#4a4a44" stroke-width="1.2"/>
+<text x="380" y="490" font-size="13" fill="#333" text-anchor="middle">Concurrency (ops in flight)</text>
+<text x="20" y="251" font-size="13" fill="#333" text-anchor="middle" transform="rotate(-90 20 251)">Latency (ms)</text>
+<path d="M90.0,301.3 L113.4,288.0 L142.7,306.9 L201.3,298.3 L377.1,291.5 L670.0,280.2" fill="none" stroke="#c0392b" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round"/>
+<circle cx="90.0" cy="301.3" r="3.6" fill="#fdfdfb" stroke="#c0392b" stroke-width="2"/>
+<circle cx="113.4" cy="288.0" r="3.6" fill="#fdfdfb" stroke="#c0392b" stroke-width="2"/>
+<circle cx="142.7" cy="306.9" r="3.6" fill="#fdfdfb" stroke="#c0392b" stroke-width="2"/>
+<circle cx="201.3" cy="298.3" r="3.6" fill="#fdfdfb" stroke="#c0392b" stroke-width="2"/>
+<circle cx="377.1" cy="291.5" r="3.6" fill="#fdfdfb" stroke="#c0392b" stroke-width="2"/>
+<circle cx="670.0" cy="280.2" r="3.6" fill="#fdfdfb" stroke="#c0392b" stroke-width="2"/>
+<path d="M90.0,312.0 L113.4,301.4 L142.7,313.7 L201.3,307.4 L377.1,300.5 L670.0,286.2" fill="none" stroke="#2980b9" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round"/>
+<circle cx="90.0" cy="312.0" r="3.6" fill="#fdfdfb" stroke="#2980b9" stroke-width="2"/>
+<circle cx="113.4" cy="301.4" r="3.6" fill="#fdfdfb" stroke="#2980b9" stroke-width="2"/>
+<circle cx="142.7" cy="313.7" r="3.6" fill="#fdfdfb" stroke="#2980b9" stroke-width="2"/>
+<circle cx="201.3" cy="307.4" r="3.6" fill="#fdfdfb" stroke="#2980b9" stroke-width="2"/>
+<circle cx="377.1" cy="300.5" r="3.6" fill="#fdfdfb" stroke="#2980b9" stroke-width="2"/>
+<circle cx="670.0" cy="286.2" r="3.6" fill="#fdfdfb" stroke="#2980b9" stroke-width="2"/>
+<path d="M90.0,268.8 L113.4,239.8 L142.7,277.2 L201.3,268.4 L377.1,259.1 L670.0,247.5" fill="none" stroke="#27ae60" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round"/>
+<circle cx="90.0" cy="268.8" r="3.6" fill="#fdfdfb" stroke="#27ae60" stroke-width="2"/>
+<circle cx="113.4" cy="239.8" r="3.6" fill="#fdfdfb" stroke="#27ae60" stroke-width="2"/>
+<circle cx="142.7" cy="277.2" r="3.6" fill="#fdfdfb" stroke="#27ae60" stroke-width="2"/>
+<circle cx="201.3" cy="268.4" r="3.6" fill="#fdfdfb" stroke="#27ae60" stroke-width="2"/>
+<circle cx="377.1" cy="259.1" r="3.6" fill="#fdfdfb" stroke="#27ae60" stroke-width="2"/>
+<circle cx="670.0" cy="247.5" r="3.6" fill="#fdfdfb" stroke="#27ae60" stroke-width="2"/>
+<path d="M90.0,97.8 L113.4,84.9 L142.7,187.7 L201.3,107.6 L377.1,149.2 L670.0,175.4" fill="none" stroke="#8e44ad" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round"/>
+<circle cx="90.0" cy="97.8" r="3.6" fill="#fdfdfb" stroke="#8e44ad" stroke-width="2"/>
+<circle cx="113.4" cy="84.9" r="3.6" fill="#fdfdfb" stroke="#8e44ad" stroke-width="2"/>
+<circle cx="142.7" cy="187.7" r="3.6" fill="#fdfdfb" stroke="#8e44ad" stroke-width="2"/>
+<circle cx="201.3" cy="107.6" r="3.6" fill="#fdfdfb" stroke="#8e44ad" stroke-width="2"/>
+<circle cx="377.1" cy="149.2" r="3.6" fill="#fdfdfb" stroke="#8e44ad" stroke-width="2"/>
+<circle cx="670.0" cy="175.4" r="3.6" fill="#fdfdfb" stroke="#8e44ad" stroke-width="2"/>
+<line x1="694" y1="72" x2="720" y2="72" stroke="#c0392b" stroke-width="2.2"/>
+<circle cx="707" cy="72" r="3.4" fill="#fdfdfb" stroke="#c0392b" stroke-width="2"/>
+<text x="728" y="76" font-size="12.5" fill="#333">avg</text>
+<line x1="694" y1="96" x2="720" y2="96" stroke="#2980b9" stroke-width="2.2"/>
+<circle cx="707" cy="96" r="3.4" fill="#fdfdfb" stroke="#2980b9" stroke-width="2"/>
+<text x="728" y="100" font-size="12.5" fill="#333">p50</text>
+<line x1="694" y1="120" x2="720" y2="120" stroke="#27ae60" stroke-width="2.2"/>
+<circle cx="707" cy="120" r="3.4" fill="#fdfdfb" stroke="#27ae60" stroke-width="2"/>
+<text x="728" y="124" font-size="12.5" fill="#333">p90</text>
+<line x1="694" y1="144" x2="720" y2="144" stroke="#8e44ad" stroke-width="2.2"/>
+<circle cx="707" cy="144" r="3.4" fill="#fdfdfb" stroke="#8e44ad" stroke-width="2"/>
+<text x="728" y="148" font-size="12.5" fill="#333">p99</text>
+<text x="90" y="510" font-size="11" fill="#888">Closed loop: concurrency = ops in flight; percentiles by nearest rank</text>
+</svg>

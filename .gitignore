@@ -22,7 +22,6 @@ peer_db.json
 *.sock
 
 # analysis and temporary files
-*.svg
 *.bak
 *.orig
 *.pyc

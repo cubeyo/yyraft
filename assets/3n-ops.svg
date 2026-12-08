@@ -1,0 +1,50 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="520" viewBox="0 0 880 520" font-family="Georgia, Times New Roman, serif">
+<rect x="0" y="0" width="880" height="520" fill="#fdfdfb"/>
+<text x="90" y="28" font-size="19" fill="#1b1b1b">3 nodes: throughput vs concurrency</text>
+<text x="90" y="46" font-size="12.5" fill="#666">leader side = this batch's own elapsed time; cluster = until every node applied</text>
+<line x1="90" y1="446.0" x2="670" y2="446.0" stroke="#e2e0da" stroke-width="1"/>
+<text x="78" y="450.0" font-size="12" fill="#555" text-anchor="end">0</text>
+<line x1="90" y1="338.4" x2="670" y2="338.4" stroke="#e2e0da" stroke-width="1" stroke-dasharray="3 4"/>
+<text x="78" y="342.4" font-size="12" fill="#555" text-anchor="end">1,000</text>
+<line x1="90" y1="230.8" x2="670" y2="230.8" stroke="#e2e0da" stroke-width="1" stroke-dasharray="3 4"/>
+<text x="78" y="234.8" font-size="12" fill="#555" text-anchor="end">2,000</text>
+<line x1="90" y1="123.2" x2="670" y2="123.2" stroke="#e2e0da" stroke-width="1" stroke-dasharray="3 4"/>
+<text x="78" y="127.2" font-size="12" fill="#555" text-anchor="end">3,000</text>
+<line x1="90.0" y1="446" x2="90.0" y2="451" stroke="#8a8a80" stroke-width="1"/>
+<text x="90.0" y="467" font-size="12" fill="#555" text-anchor="middle">1</text>
+<line x1="113.4" y1="446" x2="113.4" y2="451" stroke="#8a8a80" stroke-width="1"/>
+<text x="113.4" y="467" font-size="12" fill="#555" text-anchor="middle">5</text>
+<line x1="142.7" y1="446" x2="142.7" y2="451" stroke="#8a8a80" stroke-width="1"/>
+<text x="142.7" y="467" font-size="12" fill="#555" text-anchor="middle">10</text>
+<line x1="201.3" y1="446" x2="201.3" y2="451" stroke="#8a8a80" stroke-width="1"/>
+<text x="201.3" y="467" font-size="12" fill="#555" text-anchor="middle">20</text>
+<line x1="377.1" y1="446" x2="377.1" y2="451" stroke="#8a8a80" stroke-width="1"/>
+<text x="377.1" y="467" font-size="12" fill="#555" text-anchor="middle">50</text>
+<line x1="670.0" y1="446" x2="670.0" y2="451" stroke="#8a8a80" stroke-width="1"/>
+<text x="670.0" y="467" font-size="12" fill="#555" text-anchor="middle">100</text>
+<line x1="90" y1="446" x2="670" y2="446" stroke="#4a4a44" stroke-width="1.2"/>
+<line x1="90" y1="56" x2="90" y2="446" stroke="#4a4a44" stroke-width="1.2"/>
+<text x="380" y="490" font-size="13" fill="#333" text-anchor="middle">Concurrency (ops in flight)</text>
+<text x="20" y="251" font-size="13" fill="#333" text-anchor="middle" transform="rotate(-90 20 251)">Throughput (op/s)</text>
+<path d="M90.0,442.0 L113.4,426.4 L142.7,406.6 L201.3,365.6 L377.1,253.5 L670.0,84.9" fill="none" stroke="#c0392b" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round"/>
+<circle cx="90.0" cy="442.0" r="3.6" fill="#fdfdfb" stroke="#c0392b" stroke-width="2"/>
+<circle cx="113.4" cy="426.4" r="3.6" fill="#fdfdfb" stroke="#c0392b" stroke-width="2"/>
+<circle cx="142.7" cy="406.6" r="3.6" fill="#fdfdfb" stroke="#c0392b" stroke-width="2"/>
+<circle cx="201.3" cy="365.6" r="3.6" fill="#fdfdfb" stroke="#c0392b" stroke-width="2"/>
+<circle cx="377.1" cy="253.5" r="3.6" fill="#fdfdfb" stroke="#c0392b" stroke-width="2"/>
+<circle cx="670.0" cy="84.9" r="3.6" fill="#fdfdfb" stroke="#c0392b" stroke-width="2"/>
+<path d="M90.0,442.0 L113.4,426.4 L142.7,406.6 L201.3,365.6 L377.1,253.5 L670.0,85.0" fill="none" stroke="#2980b9" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round"/>
+<circle cx="90.0" cy="442.0" r="3.6" fill="#fdfdfb" stroke="#2980b9" stroke-width="2"/>
+<circle cx="113.4" cy="426.4" r="3.6" fill="#fdfdfb" stroke="#2980b9" stroke-width="2"/>
+<circle cx="142.7" cy="406.6" r="3.6" fill="#fdfdfb" stroke="#2980b9" stroke-width="2"/>
+<circle cx="201.3" cy="365.6" r="3.6" fill="#fdfdfb" stroke="#2980b9" stroke-width="2"/>
+<circle cx="377.1" cy="253.5" r="3.6" fill="#fdfdfb" stroke="#2980b9" stroke-width="2"/>
+<circle cx="670.0" cy="85.0" r="3.6" fill="#fdfdfb" stroke="#2980b9" stroke-width="2"/>
+<line x1="694" y1="72" x2="720" y2="72" stroke="#c0392b" stroke-width="2.2"/>
+<circle cx="707" cy="72" r="3.4" fill="#fdfdfb" stroke="#c0392b" stroke-width="2"/>
+<text x="728" y="76" font-size="12.5" fill="#333">leader-side op/s</text>
+<line x1="694" y1="96" x2="720" y2="96" stroke="#2980b9" stroke-width="2.2"/>
+<circle cx="707" cy="96" r="3.4" fill="#fdfdfb" stroke="#2980b9" stroke-width="2"/>
+<text x="728" y="100" font-size="12.5" fill="#333">whole-cluster op/s</text>
+<text x="90" y="510" font-size="11" fill="#888">The closer the two lines, the smaller the follower catch-up cost</text>
+</svg>
