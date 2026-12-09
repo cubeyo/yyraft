@@ -497,6 +497,13 @@ public:
             {
                 co_await yyasio::sleep(node->_scheduler, std::chrono::milliseconds(10));
 
+                // nothing is handed to a node that does not know its peers yet: a message taken
+                // here goes straight into the node, which drops it silently when the sender is not
+                // in its peer map. registration is what boot() does before the ready handshake,
+                // so this only skips the ticks between the thread starting and run() returning
+                if (!context->_peers_registered)
+                    continue;
+
                 raft::Node::MsgSetType all_received;
                 bool stop_node = false;
                 {
@@ -612,7 +619,40 @@ public:
         yyasio::Task<void> boot(NodeContext* context)
         {
             co_await context->_node->run();
+            // the whole edge set of this node is registered here, once, on the thread that owns the
+            // node: register_peer() fills the node's peer map and rings an event that belongs to
+            // this thread. after run() the state machine is loaded, so the status message this
+            // produces carries the applied index right away instead of waiting for a keepalive
+            // tick, and before the ready handshake no peer can be told about this node before this
+            // node knows about it
+            register_peers(context);
             context->_ready.set_value();
+        }
+
+        // connect() only records the edge, because at that point neither end may have a Node yet --
+        // register_peer() cannot be called from there without crossing onto another thread. so the
+        // registration of every edge this node has is done here, at once, when the node starts.
+        // an edge wired after boot (connect_node() on a running pair) is still picked up by
+        // send_to(), which registers whatever the boot pass did not see
+        void register_peers(NodeContext* context)
+        {
+            std::lock_guard<std::mutex> lock(_mutex);
+            auto iter = _connections.lower_bound({context->_node_id, {}});
+            while (iter != _connections.end() && std::get<0>(iter->first) == context->_node_id)
+            {
+                const message::NodeId& peer = std::get<1>(iter->first);
+                auto& status = iter->second;
+                // the second element is always the other end: lower_bound() parks the iterator on
+                // the entry whose first element is this node, whichever side of the pair it sits on
+                if (context->_node_id < peer)
+                    status->node1_registered = true;
+                else
+                    status->node2_registered = true;
+
+                context->_node->register_peer(peer);
+                iter++;
+            }
+            context->_peers_registered = true;
         }
 
         void connect(message::NodeId node_id1, message::NodeId node_id2)
@@ -645,16 +685,18 @@ public:
             }
         }
 
+        // whether the edge lets <node_id1> send to <node_id2> right now. only the sender's own end
+        // has to be registered: the receiver registers all of its edges in boot(), before its
+        // send_to() takes anything out of _pending_messages, so a message that arrives ahead of
+        // the receiver starting waits there instead of being thrown away
         bool can_send_locked(const message::NodeId& node_id1, const message::NodeId& node_id2)
         {
             auto status = get_conn_status(node_id1, node_id2);
-            if (!status->node1_registered || !status->node2_registered)
-                return false;
 
             if (node_id1 < node_id2)
-                return status->allow_send_to_node2;
+                return status->node1_registered && status->allow_send_to_node2;
             else
-                return status->allow_send_to_node1;
+                return status->node2_registered && status->allow_send_to_node1;
         }
 
         void stop_node(const message::NodeId& node_id)
@@ -664,17 +706,22 @@ public:
         }
 
         // a node that comes back carries a new Node, which knows no peers: the pairs it is part of
-        // go back to the registration path. the allow flags are the connection intent and stay as
-        // they are -- whether the two ends may talk is not a restart's to decide
+        // go back to the registration path. only the restarted end is cleared -- the peer that
+        // stayed up still holds this one in its peer map, and dropping its flag would stop it from
+        // sending anything until this node boots again. the allow flags are the connection intent
+        // and stay as they are: whether the two ends may talk is not a restart's to decide
         void reset_registrations(const message::NodeId& node_id)
         {
             std::lock_guard<std::mutex> lock(_mutex);
             for (auto& entry : _connections)
             {
-                if (std::get<0>(entry.first) != node_id && std::get<1>(entry.first) != node_id)
+                // one entry per pair: the mirrored key shares the same status
+                if (std::get<0>(entry.first) != node_id)
                     continue;
-                entry.second->node1_registered = false;
-                entry.second->node2_registered = false;
+                if (node_id < std::get<1>(entry.first))
+                    entry.second->node1_registered = false;
+                else
+                    entry.second->node2_registered = false;
             }
         }
 
@@ -722,6 +769,9 @@ public:
         std::unique_ptr<http::SimpleHttpServer> _http_server;
         MockUserNode _user_node;
         std::promise<void> _ready;
+        // set by boot() once every edge of this node has been registered; send_to() hands nothing
+        // to a node that has not got there yet. only the node's own thread touches it
+        bool _peers_registered = false;
     };
 
 public:
@@ -761,8 +811,9 @@ public:
         _message_router.disconnect(node_id1, node_id2);
     }
 
-    // wire <nodes> in <topology>: every edge of it, in both directions. connecting before the ends
-    // boot is what lets the router register the pair on its first tick, the same as connect_node()
+    // wire <nodes> in <topology>: every edge of it, in both directions. an edge only has to exist
+    // before the ends boot for the registration to be part of their startup: boot() registers every
+    // edge its node has, so a node is a known peer of its neighbours from the moment it is up
     void connect_topology(Topology topology, const std::vector<message::NodeId>& nodes)
     {
         for (const auto& [first, second] : topology_edges(topology, nodes.size()))

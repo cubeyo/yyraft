@@ -1,4 +1,5 @@
 #include <cerrno>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -244,6 +245,89 @@ struct RunClosure
     yyraft::http::SimpleHttpServer* _http_server;
 };
 
+// An operator's stop, as opposed to the SIGTERM a launcher sends. The reply goes out first, then
+// the node winds down in the order that leaves nothing running behind it: p2p first, so no new
+// message reaches raft from here on; raft next, which closes the descriptors it owns and answers
+// the waits still parked on its submit and apply queues; the http server after that, since it is
+// the channel this reply travelled on and it counts its own connections; the scheduler last.
+//
+// Why it exists at all: main only returns once the scheduler has left run(), and the leak checkers
+// run when the process exits normally. A SIGTERM kills the process before either happens, so a
+// demo driven that way can never be checked for leaks -- this route is what gives them the exit.
+struct StopNodeHandler
+{
+    StopNodeHandler(yyraft::raft::Node* raft_node, yyraft::p2p::Node* p2p_node,
+                    yyraft::http::SimpleHttpServer* http_server, yyasio::Scheduler* scheduler)
+    : _raft_node(raft_node)
+    , _p2p_node(p2p_node)
+    , _http_server(http_server)
+    , _scheduler(scheduler)
+    {
+    }
+
+    yyasio::Task<void> operator()(const nlohmann::json&, nlohmann::json& response) const
+    {
+        // the four handles travel by value: the server copies this handler into the connection
+        // that carried the request and frees that copy when the connection ends, so a chain that
+        // held on to `this` would read freed memory the moment the reply went out
+        stop_chain(_raft_node, _p2p_node, _http_server, _scheduler).detach();
+        response["status"] = "ok";
+        co_return;
+    }
+
+private:
+    // the node stops its background loops through the same ticks it runs them on, so the waits
+    // below poll rather than block; the budgets are what turns a wedged loop into an exit that
+    // still happens instead of a node that hangs on its way out
+    static constexpr long kPeerStopBudgetMs = 30000;
+    static constexpr long kHttpStopBudgetMs = 5000;
+    static constexpr long kPollIntervalMs = 100;
+
+    static yyasio::Task<void> sleep_ms(yyasio::Scheduler* scheduler, long ms)
+    {
+        co_await yyasio::sleep(scheduler, std::chrono::milliseconds(ms));
+        co_return;
+    }
+
+    // runs on the scheduler thread, which is where the http handler runs too: every field it
+    // reads below is written by that same thread
+    static yyasio::Task<void> stop_chain(yyraft::raft::Node* raft_node, yyraft::p2p::Node* p2p_node,
+                                         yyraft::http::SimpleHttpServer* http_server,
+                                         yyasio::Scheduler* scheduler)
+    {
+        // the reply is written by the server once the handler coroutine returns, so the chain
+        // gives that a moment before it asks the server to stop counting connections
+        co_await sleep_ms(scheduler, kPollIntervalMs);
+
+        p2p_node->shutdown();
+        for (long waited = 0;
+             waited < kPeerStopBudgetMs && p2p_node->_status != yyraft::p2p::Node::STOPPED;
+             waited += kPollIntervalMs)
+        {
+            co_await sleep_ms(scheduler, kPollIntervalMs);
+        }
+        // a peer layer that overran its budget is still past STOPPING_NEW_CONNECTIONS, so raft
+        // is not handed anything new below; the remaining work is bounded anyway
+        co_await raft_node->stop();
+
+        http_server->stop();
+        for (long waited = 0;
+             waited < kHttpStopBudgetMs && !http_server->stopped();
+             waited += kPollIntervalMs)
+        {
+            co_await sleep_ms(scheduler, kPollIntervalMs);
+        }
+
+        scheduler->stop();
+        co_return;
+    }
+
+    yyraft::raft::Node* _raft_node;
+    yyraft::p2p::Node* _p2p_node;
+    yyraft::http::SimpleHttpServer* _http_server;
+    yyasio::Scheduler* _scheduler;
+};
+
 int main(int argc, char* argv[])
 {
     po::options_description desc("Options");
@@ -327,6 +411,7 @@ int main(int argc, char* argv[])
     http_server.register_json_handler("POST", "/raft/switch_leader", yyraft::http::handlers::SwitchLeaderHandler(&raft_node));
     http_server.register_json_handler("POST", "/raft/get_tx", yyraft::http::handlers::GetTxHandler(&raft_node));
     http_server.register_json_handler("POST", "/shutdown", yyraft::http::handlers::ShutdownHandler(&p2p_node));
+    http_server.register_json_handler("POST", "/stop", StopNodeHandler(&raft_node, &p2p_node, &http_server, &scheduler));
 
     // the closure stays on the stack for as long as main runs: the detached coroutine holds a
     // pointer to it, so a temporary would be read after its scope had ended
