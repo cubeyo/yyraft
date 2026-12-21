@@ -740,6 +740,7 @@ private:
                 new_msg.applied_index = _state.index();
             }
             _msgs_to_send[peer].emplace_back(std::move(new_msg));
+            _tx_msg_sizes[peer].push_back(0);
             exist = &std::get<message::RaftMessage>(_msgs_to_send[peer].back());
         }
 
@@ -752,48 +753,84 @@ private:
         std::optional<message::Transaction> tx_to_feed,
         message::SigSeenMap sigs_to_feed)
     {
-        message::TransactionMessage* exist = nullptr;
-        for (auto& msg: _msgs_to_send[peer])
+        // MessageBody carries a 4-byte variant index before the TransactionMessage body, and the
+        // map adds a 4-byte entry count: both count against the p2p body limit.
+        static constexpr std::size_t kTxMessageOverhead = sizeof(std::uint32_t) * 2;
+        const std::size_t tx_info_size = message::packed_size(tx_info);
+
+        auto& messages = _msgs_to_send[peer];
+        auto& message_sizes = _tx_msg_sizes[peer];
+        for (std::size_t idx = 0; idx < messages.size(); ++idx)
         {
-            auto* tx_msg = std::get_if<message::TransactionMessage>(&msg);
+            auto* tx_msg = std::get_if<message::TransactionMessage>(&messages[idx]);
             if (!tx_msg)
                 continue;
-            if (tx_msg->transactions.contains(tx_info) || tx_msg->transactions.size() < _config.raft.max_transactions_to_feed_per_batch)
+
+            const std::size_t current_size = message_sizes[idx];
+            auto existing = tx_msg->transactions.find(tx_info);
+            if (existing != tx_msg->transactions.end())
             {
-                exist = tx_msg;
-                break;
+                message::TransactionWithSigs merged = existing->second;
+                if (tx_to_feed && !merged.transaction)
+                    merged.transaction = tx_to_feed;
+                for (const auto& [sig, seen] : sigs_to_feed)
+                {
+                    auto& target = merged.signatures[sig];
+                    target.insert(seen.begin(), seen.end());
+                }
+
+                const std::size_t old_entry_size =
+                    tx_info_size + message::packed_size(existing->second);
+                const std::size_t new_entry_size =
+                    tx_info_size + message::packed_size(merged);
+                const std::size_t delta = new_entry_size - old_entry_size;
+                if (current_size + delta <= message::MAX_MSG_SIZE)
+                {
+                    existing->second = std::move(merged);
+                    message_sizes[idx] += delta;
+                    return;
+                }
+                continue;
+            }
+
+            if (tx_msg->transactions.size() >= _config.raft.max_transactions_to_feed_per_batch)
+                continue;
+
+            message::TransactionWithSigs candidate;
+            candidate.transaction = tx_to_feed;
+            candidate.signatures = sigs_to_feed;
+            const std::size_t entry_size = tx_info_size + message::packed_size(candidate);
+            if (current_size + entry_size <= message::MAX_MSG_SIZE)
+            {
+                tx_msg->transactions.emplace(tx_info, std::move(candidate));
+                message_sizes[idx] += entry_size;
+                return;
             }
         }
-        if (!exist)
-        {
-            _msgs_to_send[peer].emplace_back(message::TransactionMessage{});
-            exist = &std::get<message::TransactionMessage>(_msgs_to_send[peer].back());
-        }
 
-        assert (exist);
-
-        auto& tx_with_sigs = exist->transactions[tx_info];
-        if (tx_to_feed && !tx_with_sigs.transaction)
-        {
-            tx_with_sigs.transaction = std::move(tx_to_feed);
-        }
-        for (auto& [sig, seen] : sigs_to_feed)
-        {
-            auto& target = tx_with_sigs.signatures[sig];
-            target.insert(seen.begin(), seen.end());
-        }
+        messages.emplace_back(message::TransactionMessage{});
+        message_sizes.push_back(kTxMessageOverhead);
+        auto* tx_msg = &std::get<message::TransactionMessage>(messages.back());
+        message::TransactionWithSigs candidate;
+        candidate.transaction = std::move(tx_to_feed);
+        candidate.signatures = std::move(sigs_to_feed);
+        const std::size_t entry_size = tx_info_size + message::packed_size(candidate);
+        tx_msg->transactions.emplace(tx_info, std::move(candidate));
+        message_sizes.back() += entry_size;
     }
 
     template<typename MsgType, typename... Args>
     void add_message_to_send(const message::NodeId& peer, Args&&... args)
     {
         _msgs_to_send[peer].emplace_back(MsgType { std::forward<Args>(args)... });
+        _tx_msg_sizes[peer].push_back(0);
     }
 
     template<typename MsgType>
     void add_message_to_send(const message::NodeId& peer, MsgType msg)
     {
         _msgs_to_send[peer].emplace_back(std::move(msg));
+        _tx_msg_sizes[peer].push_back(0);
     }
 
     bool is_transaction_acceptable(const message::Transaction& tx);
@@ -819,6 +856,9 @@ private:
     // prepared messages
     yyasio::Event<int> _message_ready_doorbell;
     MsgSetType _msgs_to_send;
+    // packed body bytes for each queued message, parallel to _msgs_to_send (zero for non
+    // TransactionMessage entries); used to split feed messages below MAX_MSG_SIZE
+    std::map<message::NodeId, std::vector<std::size_t>> _tx_msg_sizes;
     // the work this node has done, reported verbatim by dump_status. plain counters, not atomics:
     // every one of them is touched on the thread that runs the scheduler, and so is the read
     RaftStatus::Counters _counters;

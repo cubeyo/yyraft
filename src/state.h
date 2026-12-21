@@ -54,7 +54,8 @@ public:
     /// \brief apply a transaction to state machine
     ///        the caller must ensure tx.index == _index + 1
     ///        a user operation lands on the user machine on a worker thread, so this is a coroutine
-    ///        and the caller hands in the scheduler that runs it
+    ///        and the caller hands in the scheduler that runs it; a failed user apply aborts the
+    ///        process through LOG_FATAL rather than letting a committed transaction be skipped
     yyasio::Task<bool> apply(const message::Transaction& tx, yyasio::Scheduler* scheduler);
 
     std::uint64_t index() const { assert (is_initialized()); return _index; }

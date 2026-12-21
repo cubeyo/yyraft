@@ -10,6 +10,7 @@
 #include <iostream>
 #include <set>
 #include <string>
+#include <streambuf>
 #include <tuple>
 #include <unordered_set>
 #include <variant>
@@ -1028,6 +1029,41 @@ inline void pack(std::ostream& os, const SegmentMessage& msg)
 {
     return unpack(is, &msg->index) &&
            unpack(is, &msg->files);
+}
+
+class CountingStreamBuf final : public std::streambuf
+{
+public:
+    std::size_t size() const
+    {
+        return _size;
+    }
+
+protected:
+    std::streamsize xsputn(const char*, std::streamsize count) override
+    {
+        _size += static_cast<std::size_t>(count);
+        return count;
+    }
+
+    int overflow(int ch) override
+    {
+        if (ch != traits_type::eof())
+            ++_size;
+        return ch;
+    }
+
+private:
+    std::size_t _size = 0;
+};
+
+template<typename T>
+std::size_t packed_size(const T& value)
+{
+    CountingStreamBuf buf;
+    std::ostream os(&buf);
+    pack(os, value);
+    return buf.size();
 }
 
 } // namespace message

@@ -2045,6 +2045,7 @@ yyasio::Task<void> Node::fetch_segment()
     // run segment fetcher, until all segment data is fetched
     bool suc = co_await _segment_fetcher->run([this](const message::NodeId& peer, message::MessageBody&& msg) {
         _msgs_to_send[peer].emplace_back(std::move(msg));
+        _tx_msg_sizes[peer].push_back(0);
         signal_message_ready();
     });
 
@@ -2112,6 +2113,7 @@ Node::MsgSetType Node::get_messages_to_send()
 {
     Node::MsgSetType ret;
     ret.swap(_msgs_to_send);
+    _tx_msg_sizes.clear();
 
     for (const auto& [peer, msgs] : ret)
     {
