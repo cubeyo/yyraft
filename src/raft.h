@@ -534,6 +534,10 @@ public:
         const std::string& encoded_op,
         std::uint64_t expire_index);
 
+    bool is_state_initialized() const;
+    encryption::pubkey_t local_pubkey() const;
+    encryption::pubkey_t current_leader() const;
+
     using SubmitOpResult = Result<OpInfo>;
     // submit and return immediately with packed transaction information
     // not waiting for apply

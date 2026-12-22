@@ -906,6 +906,8 @@ yyasio::Task<void> Node::peer_connect_loop() noexcept
     while (_status == RUNNING)
     {
         co_await yyasio::timeout(_scheduler, &ts);
+        if (_status != RUNNING)
+            break;
 
         co_await do_peer_connect();
     }
@@ -922,6 +924,9 @@ yyasio::Task<void> Node::request_address_loop() noexcept
     while (_status == RUNNING)
     {
         co_await yyasio::timeout(_scheduler, &ts);
+        if (_status != RUNNING)
+            break;
+
         if (_outbound_connection_cnt >= _config.p2p.maximum_outbound_connections)
         {
             continue;

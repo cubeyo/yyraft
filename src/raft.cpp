@@ -931,6 +931,21 @@ bool Node::is_leader() const
     return _pubkey == _state.leader();
 }
 
+bool Node::is_state_initialized() const
+{
+    return _state.is_initialized();
+}
+
+encryption::pubkey_t Node::local_pubkey() const
+{
+    return _pubkey;
+}
+
+encryption::pubkey_t Node::current_leader() const
+{
+    return _state.is_initialized() ? _state.leader() : encryption::pubkey_t {};
+}
+
 bool Node::is_witness() const
 {
     return _state.get_witnesses()->contains(_pubkey);

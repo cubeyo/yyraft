@@ -7,10 +7,17 @@
 #include <boost/test/data/test_case.hpp>
 
 #include <fcntl.h>
+#include <netinet/in.h>
+#include <signal.h>
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 #include <algorithm>
+#include <array>
+#include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -3236,6 +3243,1100 @@ BOOST_DATA_TEST_CASE(test_witnesses_elect_successor_after_leader_disconnects, to
     topology)
 {
     run_witnesses_elect_successor_after_leader_disconnects(topology);
+}
+
+BOOST_AUTO_TEST_SUITE_END()
+
+// ============================================================================
+// RaftNode: the public facade over the internal raft and p2p nodes
+// ============================================================================
+namespace
+{
+
+const char* raftnode_err_name(ErrCode code)
+{
+    switch (code)
+    {
+    case ErrCode::Success: return "Success";
+    case ErrCode::AlreadyExist: return "AlreadyExist";
+    case ErrCode::IOError: return "IOError";
+    case ErrCode::NotFound: return "NotFound";
+    case ErrCode::DataCorrupt: return "DataCorrupt";
+    case ErrCode::Invalid: return "Invalid";
+    case ErrCode::NotLeader: return "NotLeader";
+    case ErrCode::UserError: return "UserError";
+    case ErrCode::Busy: return "Busy";
+    case ErrCode::NotRunning: return "NotRunning";
+    case ErrCode::Timeout: return "Timeout";
+    case ErrCode::NotApplied: return "NotApplied";
+    case ErrCode::Failed: return "Failed";
+    }
+    return "Unknown";
+}
+
+struct RaftNodeTestSpec
+{
+    Config config;
+    encryption::seckey_t seckey { };
+    encryption::pubkey_t pubkey { };
+    std::string pubkey_hex;
+};
+
+std::string raftnode_test_root(const std::string& name)
+{
+    const char* override_dir = ::getenv("YYRAFT_UT_TMPDIR");
+    const std::filesystem::path base = override_dir && override_dir[0] != '\0'
+        ? std::filesystem::path(override_dir)
+        : std::filesystem::current_path() / "raft_ut_tmp";
+    const std::filesystem::path root = base / ("raftnode_" + name);
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+    ec.clear();
+    std::filesystem::create_directories(root, ec);
+    BOOST_REQUIRE_MESSAGE(!ec, "create " << root << " failed: " << ec.message());
+    return root.string();
+}
+
+std::string raftnode_network_id(const std::string& suffix)
+{
+    return "raftnode_ut_" + suffix + "_" + std::to_string(::getpid());
+}
+
+std::vector<std::uint16_t> raftnode_pick_free_ports(std::size_t count)
+{
+    std::vector<int> fds;
+    std::vector<std::uint16_t> ports;
+    fds.reserve(count);
+    ports.reserve(count);
+    for (std::size_t i = 0; i < count; ++i)
+    {
+        const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        BOOST_REQUIRE_MESSAGE(fd >= 0, "socket for free port failed: " << strerror(errno));
+        sockaddr_in addr { };
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = 0;
+        const int bound = ::bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
+        if (bound != 0)
+        {
+            const int err = errno;
+            ::close(fd);
+            for (const int open_fd : fds)
+                ::close(open_fd);
+            BOOST_FAIL("bind loopback port 0 failed: " << strerror(err));
+        }
+        socklen_t len = sizeof(addr);
+        const int named = ::getsockname(fd, reinterpret_cast<sockaddr*>(&addr), &len);
+        if (named != 0)
+        {
+            const int err = errno;
+            ::close(fd);
+            for (const int open_fd : fds)
+                ::close(open_fd);
+            BOOST_FAIL("getsockname failed: " << strerror(err));
+        }
+        ports.push_back(ntohs(addr.sin_port));
+        fds.push_back(fd);
+    }
+    for (const int fd : fds)
+        ::close(fd);
+    return ports;
+}
+
+RaftNodeTestSpec make_raftnode_spec(const std::string& root, const std::string& name,
+    std::uint16_t port, const std::string& network_id)
+{
+    RaftNodeTestSpec spec;
+    const std::string data_dir = root + "/" + name;
+    std::error_code ec;
+    std::filesystem::create_directories(data_dir, ec);
+    BOOST_REQUIRE_MESSAGE(!ec, "create " << data_dir << " failed: " << ec.message());
+
+    spec.config.raft.data_dir = data_dir;
+    // a relative recycle_dir is created against the current directory; keep it inside the test tree
+    spec.config.raft.recycle_dir = data_dir + "/recycle";
+    spec.config.raft.segment_fetch_trigger_wait_seconds = 1;
+
+    spec.config.p2p.service_ip = "127.0.0.1";
+    spec.config.p2p.listen_port = port;
+    spec.config.p2p.network_id = network_id;
+    spec.config.p2p.peer_db_file = data_dir + "/peer_db.json";
+    spec.config.p2p.seckey_file = data_dir + "/key.bin";
+    spec.config.p2p.heartbeat_check_interval_in_seconds = 1;
+    spec.config.p2p.heartbeat_idle_threshold_in_seconds = 30;
+    spec.config.p2p.connection_cleanup_interval_in_seconds = 1;
+    spec.config.p2p.peer_connect_interval_in_seconds = 1;
+    spec.config.p2p.address_request_interval_in_seconds = 1;
+    spec.config.p2p.peer_db_store_interval_in_seconds = 1;
+
+    spec.seckey = encryption::generate_private_key();
+    const bool derived = encryption::pubkey_from_seckey(spec.seckey, &spec.pubkey);
+    BOOST_REQUIRE_MESSAGE(derived, "deriving pubkey failed");
+    BOOST_REQUIRE_MESSAGE(encryption::save_private_key(spec.seckey, spec.config.p2p.seckey_file),
+        "saving private key failed: " << spec.config.p2p.seckey_file);
+    spec.pubkey_hex = tool::hexlify(spec.pubkey);
+    return spec;
+}
+
+class RaftNodeGenesisUserNode : public UserNode
+{
+public:
+    bool apply(const std::string&) override { return true; }
+    bool take_snapshot(const std::string&) override { return true; }
+    bool load_snapshot(const std::string&) override { return true; }
+};
+
+void write_raftnode_genesis(const RaftNodeTestSpec& spec,
+    const encryption::pubkey_t& leader,
+    const std::set<encryption::pubkey_t>& witnesses)
+{
+    const auto& raft = spec.config.raft;
+    const std::filesystem::path segment_dir =
+        std::filesystem::path(raft.data_dir) / raft.segment_dir;
+    std::error_code ec;
+    std::filesystem::create_directories(segment_dir, ec);
+    BOOST_REQUIRE_MESSAGE(!ec, "create " << segment_dir << " failed: " << ec.message());
+    BOOST_REQUIRE_MESSAGE(witnesses.contains(leader),
+        "genesis leader is not among the witnesses");
+    BOOST_REQUIRE_MESSAGE(witnesses.size() % 2 == 1,
+        "genesis has an even witness count: " << witnesses.size());
+
+    std::ostringstream genesis;
+    message::pack(genesis, std::uint64_t { 0 });
+    message::pack(genesis, leader);
+    message::pack(genesis, witnesses);
+    message::pack(genesis, std::map<std::uint64_t, std::set<std::uint64_t>> { });
+
+    RaftNodeGenesisUserNode user;
+    raft::State state(&user);
+    BOOST_REQUIRE_MESSAGE(state.unpack(genesis.str()), "genesis state does not unpack");
+    BOOST_REQUIRE_MESSAGE(state.index() == 0, "genesis state index is not 0");
+
+    const std::string segment_path = segment_dir.string();
+    bool created = false;
+    std::string failure;
+    RingRunner ring;
+    const bool ring_finished = ring.run([&](yyasio::Scheduler* scheduler) -> yyasio::Task<void> {
+        const int parent_fd =
+            co_await yyasio::openat(scheduler, AT_FDCWD, segment_path.c_str(), O_RDONLY | O_DIRECTORY);
+        if (parent_fd < 0)
+        {
+            failure = "open " + segment_path + ": " + strerror(-parent_fd);
+        }
+        else
+        {
+            raft::SegmentHelper helper(scheduler, parent_fd);
+            const Result<void> made = co_await helper.create_segment(state);
+            created = made.ok();
+            if (!created)
+                failure = std::string("create_segment: ") + strerror(-made.err());
+            co_await io::close(scheduler, parent_fd);
+        }
+        scheduler->stop();
+        co_return;
+    });
+    BOOST_REQUIRE_MESSAGE(ring_finished, "the ring writing genesis never finished");
+    BOOST_REQUIRE_MESSAGE(created, "genesis segment was not created: " << failure);
+}
+
+void write_raftnode_peer_db(const std::vector<RaftNodeTestSpec>& specs, std::size_t self)
+{
+    std::ofstream out(specs[self].config.p2p.peer_db_file);
+    BOOST_REQUIRE_MESSAGE(out.is_open(),
+        "open " << specs[self].config.p2p.peer_db_file << " failed");
+    for (std::size_t i = 0; i < specs.size(); ++i)
+    {
+        if (i == self)
+            continue;
+        out << "{\"ip\":\"127.0.0.1\",\"port\":"
+            << specs[i].config.p2p.listen_port << "}\n";
+    }
+    out.flush();
+    BOOST_REQUIRE_MESSAGE(out.good(),
+        "write " << specs[self].config.p2p.peer_db_file << " failed");
+}
+
+template <typename Predicate>
+bool raftnode_wait_for(Predicate pred, std::chrono::milliseconds timeout,
+    std::chrono::milliseconds step = std::chrono::milliseconds(20))
+{
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    while (true)
+    {
+        if (pred())
+            return true;
+        if (std::chrono::steady_clock::now() >= deadline)
+            return false;
+        std::this_thread::sleep_for(step);
+    }
+}
+
+void start_raftnode(RaftNode& node, UserNode& user, const Config& config)
+{
+    const ErrCode init_code = node.init(config);
+    BOOST_REQUIRE_MESSAGE(init_code == ErrCode::Success,
+        "init failed: " << raftnode_err_name(init_code));
+    const ErrCode register_code = node.register_user_node(&user);
+    BOOST_REQUIRE_MESSAGE(register_code == ErrCode::Success,
+        "register_user_node failed: " << raftnode_err_name(register_code));
+    const ErrCode run_code = node.run();
+    BOOST_REQUIRE_MESSAGE(run_code == ErrCode::Success,
+        "run failed: " << raftnode_err_name(run_code));
+}
+
+bool raftnode_wait_leader_ready(const RaftNode& node, const RaftNodeTestSpec& spec,
+    std::chrono::milliseconds timeout = std::chrono::seconds(15))
+{
+    return raftnode_wait_for([&] {
+        const auto leader = node.get_leader();
+        return leader.ok() && *leader == spec.pubkey_hex && node.is_leader();
+    }, timeout);
+}
+
+class RaftNodeRecordingUserNode : public UserNode
+{
+public:
+    bool apply(const std::string& encoded_op) override
+    {
+        std::lock_guard<std::mutex> lock(_mutex);
+        _state.push_back(encoded_op);
+        _apply_calls.push_back(encoded_op);
+        return true;
+    }
+
+    bool take_snapshot(const std::string& snapshot_dir) override
+    {
+        std::lock_guard<std::mutex> lock(_mutex);
+        ++_snapshot_calls;
+        std::ofstream out(snapshot_dir + "/state.txt");
+        if (!out.is_open())
+            return false;
+        for (const std::string& op : _state)
+            out << op << '\n';
+        out.flush();
+        return out.good();
+    }
+
+    bool load_snapshot(const std::string& snapshot_dir) override
+    {
+        std::vector<std::string> loaded;
+        std::ifstream in(snapshot_dir + "/state.txt");
+        if (in.is_open())
+        {
+            std::string line;
+            while (std::getline(in, line))
+            {
+                if (!line.empty())
+                    loaded.push_back(line);
+            }
+            if (in.bad())
+                return false;
+        }
+        std::lock_guard<std::mutex> lock(_mutex);
+        _state = std::move(loaded);
+        ++_load_calls;
+        return true;
+    }
+
+    std::vector<std::string> state() const
+    {
+        std::lock_guard<std::mutex> lock(_mutex);
+        return _state;
+    }
+
+    std::vector<std::string> apply_calls() const
+    {
+        std::lock_guard<std::mutex> lock(_mutex);
+        return _apply_calls;
+    }
+
+    int snapshot_calls() const
+    {
+        std::lock_guard<std::mutex> lock(_mutex);
+        return _snapshot_calls;
+    }
+
+    int load_calls() const
+    {
+        std::lock_guard<std::mutex> lock(_mutex);
+        return _load_calls;
+    }
+
+private:
+    mutable std::mutex _mutex;
+    std::vector<std::string> _state;
+    std::vector<std::string> _apply_calls;
+    int _snapshot_calls = 0;
+    int _load_calls = 0;
+};
+
+class RaftNodeFailingUserNode : public UserNode
+{
+public:
+    bool apply(const std::string&) override { return false; }
+    bool take_snapshot(const std::string&) override { return true; }
+    bool load_snapshot(const std::string&) override { return true; }
+};
+
+} // namespace
+
+BOOST_AUTO_TEST_SUITE(RaftNodeTests)
+
+BOOST_AUTO_TEST_CASE(test_lifecycle_validation_and_uninitialized_state)
+{
+    const std::string root = raftnode_test_root("lifecycle");
+    const std::uint16_t port = raftnode_pick_free_ports(1)[0];
+
+    {
+        RaftNode node;
+        BOOST_CHECK(!node.is_leader());
+        const auto leader = node.get_leader();
+        BOOST_REQUIRE_MESSAGE(!leader.ok(), "a default node reported a leader");
+        BOOST_CHECK(leader.code() == ErrCode::NotRunning);
+        const auto submit = node.process_user_op("op");
+        BOOST_REQUIRE_MESSAGE(!submit.ok(), "a default node accepted an operation");
+        BOOST_CHECK(submit.code() == ErrCode::NotRunning);
+        BOOST_CHECK(node.connect_to_peer("127.0.0.1", 12345) == ErrCode::NotRunning);
+        BOOST_CHECK(node.connect_to_peer("", 0) == ErrCode::Invalid);
+        node.stop();
+        node.stop();
+    }
+
+    {
+        Config missing_key;
+        missing_key.p2p.seckey_file = root + "/missing-key.bin";
+        RaftNode node;
+        MockUserNode user;
+        BOOST_CHECK(node.register_user_node(&user) == ErrCode::Invalid);
+        BOOST_CHECK(node.run() == ErrCode::Invalid);
+        BOOST_CHECK(node.init(missing_key) == ErrCode::Invalid);
+        BOOST_CHECK(node.register_user_node(&user) == ErrCode::Invalid);
+        BOOST_CHECK(node.run() == ErrCode::Invalid);
+    }
+
+    RaftNodeTestSpec spec =
+        make_raftnode_spec(root, "node", port, raftnode_network_id("lifecycle"));
+    RaftNode node;
+    MockUserNode user;
+    BOOST_CHECK(node.init(spec.config) == ErrCode::Success);
+    BOOST_CHECK(node.init(spec.config) == ErrCode::Invalid);
+    BOOST_CHECK(node.register_user_node(nullptr) == ErrCode::Invalid);
+    BOOST_CHECK(node.connect_to_peer("127.0.0.1", 12345) == ErrCode::NotRunning);
+    BOOST_CHECK(node.run() == ErrCode::Invalid);
+    BOOST_CHECK(node.register_user_node(&user) == ErrCode::Success);
+    BOOST_CHECK(node.register_user_node(&user) == ErrCode::Invalid);
+    BOOST_CHECK(node.run() == ErrCode::Success);
+    BOOST_CHECK(node.run() == ErrCode::Invalid);
+    BOOST_CHECK(node.register_user_node(&user) == ErrCode::Invalid);
+
+    const auto leader = node.get_leader();
+    BOOST_REQUIRE_MESSAGE(!leader.ok(), "a node without genesis reported a leader");
+    BOOST_CHECK(leader.code() == ErrCode::Invalid);
+    BOOST_CHECK(!node.is_leader());
+    const auto submit = node.process_user_op("before-genesis");
+    BOOST_REQUIRE_MESSAGE(!submit.ok(), "a node without genesis accepted an operation");
+    BOOST_CHECK(submit.code() == ErrCode::Invalid);
+    BOOST_CHECK(user.applied().empty());
+    BOOST_CHECK(node.connect_to_peer("", 12345) == ErrCode::Invalid);
+    BOOST_CHECK(node.connect_to_peer("127.0.0.1", 0) == ErrCode::Invalid);
+    BOOST_CHECK(node.connect_to_peer("127.0.0.1", 12345) == ErrCode::Success);
+
+    node.stop();
+    node.stop();
+    BOOST_CHECK(!node.is_leader());
+    BOOST_CHECK(node.get_leader().code() == ErrCode::NotRunning);
+    BOOST_CHECK(node.process_user_op("after-stop").code() == ErrCode::NotRunning);
+    BOOST_CHECK(node.connect_to_peer("127.0.0.1", 12345) == ErrCode::NotRunning);
+    BOOST_CHECK(node.run() == ErrCode::Invalid);
+}
+
+BOOST_AUTO_TEST_CASE(test_http_config_validation_and_disabled_default)
+{
+    Config defaults;
+    BOOST_CHECK(!defaults.http.enabled);
+
+    const std::string root = raftnode_test_root("http_config");
+    const std::uint16_t port = raftnode_pick_free_ports(1)[0];
+    RaftNodeTestSpec spec =
+        make_raftnode_spec(root, "node", port, raftnode_network_id("http_config"));
+
+    {
+        RaftNode node;
+        Config bad = spec.config;
+        bad.http.enabled = true;
+        bad.http.sock_file.clear();
+        BOOST_CHECK(node.init(bad) == ErrCode::Invalid);
+    }
+    {
+        RaftNode node;
+        Config bad = spec.config;
+        bad.http.enabled = true;
+        bad.http.sock_file =
+            root + "/" + std::string(sizeof(sockaddr_un::sun_path), 'x');
+        BOOST_CHECK(node.init(bad) == ErrCode::Invalid);
+    }
+    {
+        RaftNode node;
+        Config disabled = spec.config;
+        disabled.http.enabled = false;
+        disabled.http.sock_file.clear();
+        BOOST_CHECK(node.init(disabled) == ErrCode::Success);
+    }
+
+    const std::string sock_file = root + "/disabled.sock";
+    spec.config.http.sock_file = sock_file;
+    write_raftnode_genesis(spec, spec.pubkey, std::set<encryption::pubkey_t> { spec.pubkey });
+
+    MockUserNode user;
+    RaftNode node;
+    start_raftnode(node, user, spec.config);
+    BOOST_REQUIRE_MESSAGE(raftnode_wait_leader_ready(node, spec),
+        "disabled-http node never became leader; get_leader="
+        << raftnode_err_name(node.get_leader().code()));
+    BOOST_CHECK(!std::filesystem::exists(sock_file));
+    const auto submitted = node.process_user_op("no-http-op");
+    BOOST_CHECK(submitted.ok());
+    node.stop();
+    BOOST_CHECK(!std::filesystem::exists(sock_file));
+}
+
+BOOST_AUTO_TEST_CASE(test_http_endpoints_when_enabled)
+{
+    const std::string root = raftnode_test_root("http_enabled");
+    const std::uint16_t port = raftnode_pick_free_ports(1)[0];
+    RaftNodeTestSpec spec =
+        make_raftnode_spec(root, "node", port, raftnode_network_id("http_enabled"));
+    const std::string sock_file = root + "/http.sock";
+    BOOST_REQUIRE_LT(sock_file.size(), sizeof(sockaddr_un::sun_path));
+    spec.config.http.enabled = true;
+    spec.config.http.sock_file = sock_file;
+    write_raftnode_genesis(spec, spec.pubkey, std::set<encryption::pubkey_t> { spec.pubkey });
+
+    MockUserNode user;
+    RaftNode node;
+    start_raftnode(node, user, spec.config);
+
+    const bool ready = raftnode_wait_for([&] {
+        const HttpResponse response =
+            http_request_unix(sock_file, "GET", "/raft/status", "", 1);
+        if (response.code != 200)
+            return false;
+        const nlohmann::json parsed = nlohmann::json::parse(response.body, nullptr, false);
+        if (parsed.is_discarded() || !parsed.is_object() || !parsed.contains("data")
+            || !parsed["data"].is_object())
+            return false;
+        const nlohmann::json& data = parsed["data"];
+        if (!data.contains("state") || !data["state"].is_object()
+            || !data["state"].value("initialized", false))
+            return false;
+        if (data.value("pubkey", std::string()) != spec.pubkey_hex)
+            return false;
+        if (!data["state"].contains("leader") || !data["state"]["leader"].is_string()
+            || data["state"]["leader"].get<std::string>() != spec.pubkey_hex)
+            return false;
+        const auto leader = node.get_leader();
+        return leader.ok() && *leader == spec.pubkey_hex && node.is_leader();
+    }, std::chrono::seconds(15), std::chrono::milliseconds(100));
+    BOOST_REQUIRE_MESSAGE(ready,
+        "HTTP status endpoint never reported a ready leader; get_leader="
+        << raftnode_err_name(node.get_leader().code()));
+
+    const HttpResponse p2p_resp = http_request_unix(sock_file, "GET", "/p2p/status");
+    BOOST_REQUIRE_EQUAL(p2p_resp.code, 200);
+    const nlohmann::json p2p_json = nlohmann::json::parse(p2p_resp.body, nullptr, false);
+    BOOST_REQUIRE_MESSAGE(p2p_json.is_object() && p2p_json.contains("data")
+        && p2p_json["data"].is_object(), "unexpected p2p status: " << p2p_resp.body);
+    BOOST_CHECK_EQUAL(p2p_json.value("status", std::string()), "ok");
+    const nlohmann::json& p2p_data = p2p_json["data"];
+    BOOST_CHECK(p2p_data.contains("node_id"));
+    BOOST_CHECK_EQUAL(p2p_data["port"].get<unsigned>(),
+        static_cast<unsigned>(spec.config.p2p.listen_port));
+    BOOST_REQUIRE(p2p_data.contains("config") && p2p_data["config"].is_object());
+    BOOST_CHECK(p2p_data["config"].value("http.enabled", false));
+    BOOST_CHECK_EQUAL(
+        p2p_data["config"].value("http.sock_file", std::string()), sock_file);
+
+    nlohmann::json submit_req;
+    submit_req["nonce"] = 77;
+    submit_req["expire_index"] = 0;
+    submit_req["encoded"] = "http-op";
+    const HttpResponse submit_resp = http_request_unix(
+        sock_file, "POST", "/raft/submit", submit_req.dump(), 10);
+    BOOST_REQUIRE_EQUAL(submit_resp.code, 200);
+    const nlohmann::json submit_json =
+        nlohmann::json::parse(submit_resp.body, nullptr, false);
+    BOOST_REQUIRE_MESSAGE(submit_json.is_object()
+        && submit_json.value("status", std::string()) == "ok"
+        && submit_json.contains("data") && submit_json["data"].is_object(),
+        "HTTP submit failed: " << submit_resp.body);
+    const std::uint64_t tx_index = submit_json["data"]["index"].get<std::uint64_t>();
+    BOOST_CHECK_GT(tx_index, 0);
+    BOOST_REQUIRE_MESSAGE(raftnode_wait_for([&] {
+        return user.applied() == std::vector<std::string> { "http-op" };
+    }, std::chrono::seconds(10)), "operation submitted over HTTP was not applied");
+
+    nlohmann::json tx_req;
+    tx_req["index"] = tx_index;
+    const HttpResponse tx_resp =
+        http_request_unix(sock_file, "POST", "/raft/get_tx", tx_req.dump());
+    BOOST_REQUIRE_EQUAL(tx_resp.code, 200);
+    const nlohmann::json tx_json = nlohmann::json::parse(tx_resp.body, nullptr, false);
+    BOOST_REQUIRE_MESSAGE(tx_json.is_object()
+        && tx_json.value("status", std::string()) == "ok"
+        && tx_json.contains("data") && tx_json["data"].is_object(),
+        "HTTP get_tx failed: " << tx_resp.body);
+    BOOST_CHECK_EQUAL(
+        tx_json["data"].value("index", std::uint64_t { 0 }), tx_index);
+    const std::string tx_str = tx_json["data"].value("tx", std::string());
+    BOOST_CHECK_MESSAGE(tx_str.find("[User:N=77,E=0,L=7]") != std::string::npos,
+        "unexpected transaction string: " << tx_str);
+
+    nlohmann::json switch_req;
+    switch_req["pubkey"] = spec.pubkey_hex;
+    const HttpResponse switch_resp = http_request_unix(
+        sock_file, "POST", "/raft/switch_leader", switch_req.dump(), 10);
+    BOOST_REQUIRE_EQUAL(switch_resp.code, 200);
+    const nlohmann::json switch_json =
+        nlohmann::json::parse(switch_resp.body, nullptr, false);
+    BOOST_REQUIRE_MESSAGE(switch_json.is_object()
+        && switch_json.value("status", std::string()) == "ok"
+        && switch_json.contains("data") && switch_json["data"].is_object(),
+        "HTTP switch_leader failed: " << switch_resp.body);
+    BOOST_CHECK(switch_json["data"].contains("index"));
+
+    const HttpResponse stop_resp = http_request_unix(sock_file, "POST", "/stop");
+    BOOST_REQUIRE_EQUAL(stop_resp.code, 200);
+    const nlohmann::json stop_json = nlohmann::json::parse(stop_resp.body, nullptr, false);
+    BOOST_REQUIRE_MESSAGE(stop_json.is_object()
+        && stop_json.value("status", std::string()) == "ok",
+        "HTTP stop failed: " << stop_resp.body);
+
+    const bool stopped = raftnode_wait_for([&] {
+        if (std::filesystem::exists(sock_file))
+            return false;
+        return node.get_leader().code() == ErrCode::NotRunning;
+    }, std::chrono::seconds(30), std::chrono::milliseconds(100));
+    BOOST_REQUIRE_MESSAGE(stopped,
+        "HTTP /stop did not finish; socket exists="
+        << std::filesystem::exists(sock_file) << " get_leader="
+        << raftnode_err_name(node.get_leader().code()));
+    node.stop();
+    BOOST_CHECK(!std::filesystem::exists(sock_file));
+}
+
+BOOST_AUTO_TEST_CASE(test_single_node_leader_snapshot_and_apply)
+{
+    const std::string root = raftnode_test_root("single_node");
+    const std::uint16_t port = raftnode_pick_free_ports(1)[0];
+    RaftNodeTestSpec spec =
+        make_raftnode_spec(root, "node", port, raftnode_network_id("single"));
+    write_raftnode_genesis(spec, spec.pubkey, std::set<encryption::pubkey_t> { spec.pubkey });
+
+    MockUserNode user;
+    RaftNode node;
+    start_raftnode(node, user, spec.config);
+    BOOST_REQUIRE_MESSAGE(raftnode_wait_leader_ready(node, spec),
+        "single node never became leader; get_leader="
+        << raftnode_err_name(node.get_leader().code()));
+
+    const auto submitted = node.process_user_op("op-one");
+    BOOST_REQUIRE_MESSAGE(submitted.ok(),
+        "single node submit failed: " << raftnode_err_name(submitted.code()));
+    BOOST_CHECK(user.applied() == std::vector<std::string> { "op-one" });
+
+    node.stop();
+    BOOST_CHECK(!node.is_leader());
+    BOOST_CHECK(node.get_leader().code() == ErrCode::NotRunning);
+}
+
+BOOST_AUTO_TEST_CASE(test_concurrent_process_user_op)
+{
+    const std::string root = raftnode_test_root("concurrent");
+    const std::uint16_t port = raftnode_pick_free_ports(1)[0];
+    RaftNodeTestSpec spec =
+        make_raftnode_spec(root, "node", port, raftnode_network_id("concurrent"));
+    write_raftnode_genesis(spec, spec.pubkey, std::set<encryption::pubkey_t> { spec.pubkey });
+
+    MockUserNode user;
+    RaftNode node;
+    start_raftnode(node, user, spec.config);
+    BOOST_REQUIRE_MESSAGE(raftnode_wait_leader_ready(node, spec),
+        "single node never became leader; get_leader="
+        << raftnode_err_name(node.get_leader().code()));
+
+    constexpr int kThreads = 8;
+    constexpr int kOpsPerThread = 5;
+    constexpr std::size_t kTotalOps = static_cast<std::size_t>(kThreads * kOpsPerThread);
+    std::vector<ErrCode> codes(kTotalOps, ErrCode::Invalid);
+    std::vector<std::thread> threads;
+    threads.reserve(kThreads);
+    for (int t = 0; t < kThreads; ++t)
+    {
+        threads.emplace_back([&, t] {
+            for (int i = 0; i < kOpsPerThread; ++i)
+            {
+                const std::string op =
+                    "thread-" + std::to_string(t) + "-op-" + std::to_string(i);
+                const Result<void> result = node.process_user_op(op);
+                codes[static_cast<std::size_t>(t * kOpsPerThread + i)] = result.code();
+            }
+        });
+    }
+    for (auto& thread : threads)
+        thread.join();
+
+    for (std::size_t i = 0; i < codes.size(); ++i)
+    {
+        BOOST_CHECK_MESSAGE(codes[i] == ErrCode::Success,
+            "operation " << i << " returned " << raftnode_err_name(codes[i]));
+    }
+    const std::vector<std::string> applied = user.applied();
+    BOOST_REQUIRE_EQUAL(applied.size(), kTotalOps);
+    std::set<std::string> seen;
+    for (const auto& op : applied)
+        BOOST_CHECK_MESSAGE(seen.insert(op).second, "duplicate applied operation: " << op);
+    for (int t = 0; t < kThreads; ++t)
+    {
+        for (int i = 0; i < kOpsPerThread; ++i)
+        {
+            const std::string op =
+                "thread-" + std::to_string(t) + "-op-" + std::to_string(i);
+            BOOST_CHECK_MESSAGE(seen.contains(op), "missing applied operation: " << op);
+        }
+    }
+
+    node.stop();
+}
+
+BOOST_AUTO_TEST_CASE(test_process_user_op_timeout_without_quorum)
+{
+    const std::string root = raftnode_test_root("timeout");
+    const std::vector<std::uint16_t> ports = raftnode_pick_free_ports(3);
+    const std::string network_id = raftnode_network_id("timeout");
+    std::vector<RaftNodeTestSpec> specs;
+    specs.reserve(3);
+    for (std::size_t i = 0; i < 3; ++i)
+        specs.push_back(make_raftnode_spec(root, "node" + std::to_string(i), ports[i], network_id));
+
+    std::set<encryption::pubkey_t> witnesses;
+    for (const auto& spec : specs)
+        witnesses.insert(spec.pubkey);
+    specs[0].config.raft.apply_tx_wait_timeout_seconds = 2;
+    write_raftnode_genesis(specs[0], specs[0].pubkey, witnesses);
+
+    MockUserNode user;
+    RaftNode node;
+    start_raftnode(node, user, specs[0].config);
+    BOOST_REQUIRE_MESSAGE(raftnode_wait_leader_ready(node, specs[0]),
+        "leader node never became leader; get_leader="
+        << raftnode_err_name(node.get_leader().code()));
+
+    std::promise<Result<void>> promise;
+    std::future<Result<void>> future = promise.get_future();
+    std::thread caller([&] { promise.set_value(node.process_user_op("timeout-op")); });
+    const auto wait_status = future.wait_for(std::chrono::seconds(15));
+    if (wait_status != std::future_status::ready)
+    {
+        node.stop();
+        caller.join();
+        BOOST_FAIL("process_user_op without quorum did not time out within 15s");
+    }
+    const Result<void> result = future.get();
+    caller.join();
+    BOOST_REQUIRE_MESSAGE(!result.ok(), "process_user_op without quorum succeeded");
+    BOOST_CHECK_MESSAGE(result.code() == ErrCode::Timeout,
+        "expected Timeout, got " << raftnode_err_name(result.code()));
+    BOOST_CHECK(user.applied().empty());
+
+    node.stop();
+}
+
+BOOST_AUTO_TEST_CASE(test_submit_queue_full_returns_busy)
+{
+    const std::string root = raftnode_test_root("busy");
+    const std::uint16_t port = raftnode_pick_free_ports(1)[0];
+    RaftNodeTestSpec spec =
+        make_raftnode_spec(root, "node", port, raftnode_network_id("busy"));
+    // zero disables the facade's own pending cap and leaves the internal submit queue's
+    // check (`size() > 0`) as the one that answers Busy when a dispatched batch has more than
+    // one operation
+    spec.config.raft.submit_queue_max_size = 0;
+    write_raftnode_genesis(spec, spec.pubkey, std::set<encryption::pubkey_t> { spec.pubkey });
+
+    MockUserNode user;
+    RaftNode node;
+    start_raftnode(node, user, spec.config);
+    BOOST_REQUIRE_MESSAGE(raftnode_wait_leader_ready(node, spec),
+        "single node never became leader; get_leader="
+        << raftnode_err_name(node.get_leader().code()));
+
+    constexpr std::size_t kBurst = 32;
+    constexpr int kMaxRounds = 8;
+    std::size_t total_success = 0;
+    bool saw_busy = false;
+    for (int round = 0; round < kMaxRounds && !saw_busy; ++round)
+    {
+        std::atomic<int> ready { 0 };
+        std::atomic<bool> go { false };
+        std::vector<ErrCode> codes(kBurst, ErrCode::Success);
+        std::vector<std::thread> threads;
+        threads.reserve(kBurst);
+        for (std::size_t i = 0; i < kBurst; ++i)
+        {
+            threads.emplace_back([&, i] {
+                ready.fetch_add(1, std::memory_order_release);
+                while (!go.load(std::memory_order_acquire))
+                {
+                    // spin until the whole burst is ready, so the facade sees a full batch
+                }
+                const Result<void> result = node.process_user_op(
+                    "burst-" + std::to_string(round) + "-" + std::to_string(i));
+                codes[i] = result.code();
+            });
+        }
+        while (ready.load(std::memory_order_acquire) != static_cast<int>(kBurst))
+            std::this_thread::yield();
+        go.store(true, std::memory_order_release);
+        for (auto& thread : threads)
+            thread.join();
+
+        for (const ErrCode code : codes)
+        {
+            if (code == ErrCode::Success)
+            {
+                ++total_success;
+            }
+            else if (code == ErrCode::Busy)
+            {
+                saw_busy = true;
+            }
+            else
+            {
+                BOOST_ERROR("unexpected code from burst submit: " << raftnode_err_name(code));
+            }
+        }
+    }
+    BOOST_REQUIRE_MESSAGE(saw_busy, "no operation in the burst returned Busy");
+    BOOST_REQUIRE_EQUAL(user.applied().size(), total_success);
+
+    node.stop();
+}
+
+BOOST_AUTO_TEST_CASE(test_stop_wakes_blocked_callers)
+{
+    const std::string root = raftnode_test_root("stop_blocked");
+    const std::vector<std::uint16_t> ports = raftnode_pick_free_ports(3);
+    const std::string network_id = raftnode_network_id("stop_blocked");
+    std::vector<RaftNodeTestSpec> specs;
+    specs.reserve(3);
+    for (std::size_t i = 0; i < 3; ++i)
+        specs.push_back(make_raftnode_spec(root, "node" + std::to_string(i), ports[i], network_id));
+
+    std::set<encryption::pubkey_t> witnesses;
+    for (const auto& spec : specs)
+        witnesses.insert(spec.pubkey);
+    specs[0].config.raft.apply_tx_wait_timeout_seconds = 60;
+    write_raftnode_genesis(specs[0], specs[0].pubkey, witnesses);
+
+    MockUserNode user;
+    RaftNode node;
+    start_raftnode(node, user, specs[0].config);
+    BOOST_REQUIRE_MESSAGE(raftnode_wait_leader_ready(node, specs[0]),
+        "leader node never became leader; get_leader="
+        << raftnode_err_name(node.get_leader().code()));
+
+    constexpr int kCallers = 4;
+    std::atomic<int> started { 0 };
+    std::atomic<int> finished { 0 };
+    std::vector<ErrCode> codes(kCallers, ErrCode::Success);
+    std::vector<std::thread> callers;
+    callers.reserve(kCallers);
+    for (int i = 0; i < kCallers; ++i)
+    {
+        callers.emplace_back([&, i] {
+            started.fetch_add(1, std::memory_order_release);
+            const Result<void> result = node.process_user_op("blocked-" + std::to_string(i));
+            codes[static_cast<std::size_t>(i)] = result.code();
+            finished.fetch_add(1, std::memory_order_release);
+        });
+    }
+    while (started.load(std::memory_order_acquire) != kCallers)
+        std::this_thread::yield();
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    BOOST_CHECK_EQUAL(finished.load(std::memory_order_acquire), 0);
+
+    node.stop();
+    for (auto& caller : callers)
+        caller.join();
+
+    for (int i = 0; i < kCallers; ++i)
+    {
+        BOOST_CHECK_MESSAGE(codes[static_cast<std::size_t>(i)] == ErrCode::NotRunning,
+            "blocked caller " << i << " returned "
+            << raftnode_err_name(codes[static_cast<std::size_t>(i)]));
+    }
+    BOOST_CHECK_EQUAL(finished.load(std::memory_order_acquire), kCallers);
+    node.stop();
+    BOOST_CHECK(node.process_user_op("after-stop").code() == ErrCode::NotRunning);
+    BOOST_CHECK(node.get_leader().code() == ErrCode::NotRunning);
+    BOOST_CHECK(!node.is_leader());
+}
+
+BOOST_AUTO_TEST_CASE(test_snapshot_and_journal_replay_on_restart)
+{
+    const std::string root = raftnode_test_root("snapshot_restart");
+    const std::uint16_t port = raftnode_pick_free_ports(1)[0];
+    RaftNodeTestSpec spec =
+        make_raftnode_spec(root, "node", port, raftnode_network_id("snapshot_restart"));
+    spec.config.raft.segment_gap = 3;
+    spec.config.raft.segment_preserve_count = 1;
+    write_raftnode_genesis(spec, spec.pubkey, std::set<encryption::pubkey_t> { spec.pubkey });
+
+    const std::vector<std::string> after_snapshot { "op-1", "op-2", "op-3" };
+    const std::vector<std::string> after_four { "op-1", "op-2", "op-3", "op-4" };
+    const std::vector<std::string> after_five { "op-1", "op-2", "op-3", "op-4", "op-5" };
+
+    {
+        RaftNodeRecordingUserNode user;
+        RaftNode node;
+        start_raftnode(node, user, spec.config);
+        BOOST_REQUIRE_MESSAGE(raftnode_wait_leader_ready(node, spec),
+            "first run never became leader; get_leader="
+            << raftnode_err_name(node.get_leader().code()));
+
+        for (int i = 1; i <= 4; ++i)
+        {
+            const auto result = node.process_user_op("op-" + std::to_string(i));
+            BOOST_REQUIRE_MESSAGE(result.ok(),
+                "submit op-" << i << " failed: " << raftnode_err_name(result.code()));
+        }
+        BOOST_CHECK_MESSAGE(user.state() == after_four, "first run state mismatch");
+        BOOST_CHECK_MESSAGE(user.snapshot_calls() >= 1,
+            "no snapshot was taken before the segment cut");
+        node.stop();
+    }
+
+    {
+        RaftNodeRecordingUserNode user;
+        RaftNode node;
+        start_raftnode(node, user, spec.config);
+
+        const bool restored = raftnode_wait_for([&] {
+            if (user.state() != after_four)
+                return false;
+            const auto leader = node.get_leader();
+            return leader.ok() && *leader == spec.pubkey_hex && node.is_leader();
+        }, std::chrono::seconds(15));
+        BOOST_REQUIRE_MESSAGE(restored,
+            "restarted node did not load snapshot and replay journal; state_size="
+            << user.state().size() << " load_calls=" << user.load_calls()
+            << " apply_calls=" << user.apply_calls().size());
+
+        const std::vector<std::string> replay_calls = user.apply_calls();
+        BOOST_REQUIRE_EQUAL(replay_calls.size(), 1);
+        BOOST_CHECK_EQUAL(replay_calls[0], "op-4");
+        BOOST_CHECK_EQUAL(user.snapshot_calls(), 0);
+
+        const auto submitted = node.process_user_op("op-5");
+        BOOST_REQUIRE_MESSAGE(submitted.ok(),
+            "submit op-5 after restart failed: " << raftnode_err_name(submitted.code()));
+        BOOST_CHECK_MESSAGE(user.state() == after_five, "restarted node state mismatch");
+        node.stop();
+    }
+}
+
+BOOST_AUTO_TEST_CASE(test_three_nodes_election_and_failover)
+{
+    const std::string root = raftnode_test_root("three_nodes");
+    const std::vector<std::uint16_t> ports = raftnode_pick_free_ports(3);
+    const std::string network_id = raftnode_network_id("three_nodes");
+    std::vector<RaftNodeTestSpec> specs;
+    specs.reserve(3);
+    for (std::size_t i = 0; i < 3; ++i)
+        specs.push_back(make_raftnode_spec(root, "node" + std::to_string(i), ports[i], network_id));
+
+    std::set<encryption::pubkey_t> witnesses;
+    for (const auto& spec : specs)
+        witnesses.insert(spec.pubkey);
+    for (auto& spec : specs)
+    {
+        spec.config.raft.leader_heartbeat_seconds = 3;
+        spec.config.raft.sync_status_with_peers_seconds = 3;
+        spec.config.raft.apply_tx_wait_timeout_seconds = 30;
+        write_raftnode_genesis(spec, specs[0].pubkey, witnesses);
+    }
+    for (std::size_t i = 0; i < specs.size(); ++i)
+        write_raftnode_peer_db(specs, i);
+
+    std::array<std::unique_ptr<MockUserNode>, 3> users;
+    std::array<std::unique_ptr<RaftNode>, 3> nodes;
+    for (std::size_t i = 0; i < 3; ++i)
+    {
+        users[i] = std::make_unique<MockUserNode>();
+        nodes[i] = std::make_unique<RaftNode>();
+        start_raftnode(*nodes[i], *users[i], specs[i].config);
+    }
+    for (std::size_t i = 0; i < 3; ++i)
+    {
+        const bool ready = raftnode_wait_for([&] {
+            const auto leader = nodes[i]->get_leader();
+            return leader.ok() && *leader == specs[0].pubkey_hex
+                && nodes[i]->is_leader() == (i == 0);
+        }, std::chrono::seconds(15));
+        BOOST_REQUIRE_MESSAGE(ready, "node " << i << " did not converge to the initial leader: "
+            << raftnode_err_name(nodes[i]->get_leader().code()));
+    }
+
+    // peer_connect_loop runs once per second; give the loopback links time to handshake before
+    // submitting, so the first transaction is built with its peers already registered
+    std::this_thread::sleep_for(std::chrono::seconds(3));
+
+    const auto first = nodes[0]->process_user_op("op-1");
+    BOOST_REQUIRE_MESSAGE(first.ok(),
+        "the initial leader refused op-1: " << raftnode_err_name(first.code()));
+    const std::vector<std::string> after_first { "op-1" };
+    for (std::size_t i = 0; i < 3; ++i)
+    {
+        BOOST_REQUIRE_MESSAGE(raftnode_wait_for([&] {
+            return users[i]->applied() == after_first;
+        }, std::chrono::seconds(20)),
+            "node " << i << " did not apply op-1: applied=" << users[i]->applied().size());
+    }
+
+    const auto follower_submit = nodes[1]->process_user_op("follower-op");
+    BOOST_REQUIRE_MESSAGE(!follower_submit.ok(), "a follower accepted an operation");
+    BOOST_CHECK_MESSAGE(follower_submit.code() == ErrCode::Invalid,
+        "expected Invalid from a follower, got " << raftnode_err_name(follower_submit.code()));
+
+    std::set<encryption::pubkey_t> ordered = witnesses;
+    auto next = ordered.upper_bound(specs[0].pubkey);
+    if (next == ordered.end())
+        next = ordered.begin();
+    const encryption::pubkey_t successor_key = *next;
+    std::size_t successor = 0;
+    for (std::size_t i = 0; i < specs.size(); ++i)
+    {
+        if (specs[i].pubkey == successor_key)
+            successor = i;
+    }
+    BOOST_REQUIRE_MESSAGE(successor != 0, "successor unexpectedly equals the initial leader");
+    const std::string successor_hex = tool::hexlify(successor_key);
+
+    nodes[0]->stop();
+    BOOST_CHECK(!nodes[0]->is_leader());
+    BOOST_CHECK(nodes[0]->get_leader().code() == ErrCode::NotRunning);
+
+    for (std::size_t i = 1; i < 3; ++i)
+    {
+        const bool elected = raftnode_wait_for([&] {
+            const auto leader = nodes[i]->get_leader();
+            return leader.ok() && *leader == successor_hex
+                && nodes[i]->is_leader() == (i == successor);
+        }, std::chrono::seconds(30));
+        BOOST_REQUIRE_MESSAGE(elected, "node " << i << " did not converge to successor "
+            << successor_hex << ": get_leader="
+            << raftnode_err_name(nodes[i]->get_leader().code())
+            << " is_leader=" << nodes[i]->is_leader());
+    }
+
+    const auto second = nodes[successor]->process_user_op("op-2");
+    BOOST_REQUIRE_MESSAGE(second.ok(),
+        "the new leader refused op-2: " << raftnode_err_name(second.code()));
+    const std::vector<std::string> after_second { "op-1", "op-2" };
+    for (std::size_t i = 1; i < 3; ++i)
+    {
+        BOOST_REQUIRE_MESSAGE(raftnode_wait_for([&] {
+            return users[i]->applied() == after_second;
+        }, std::chrono::seconds(20)),
+            "node " << i << " did not apply op-2: applied=" << users[i]->applied().size());
+    }
+    BOOST_CHECK(users[0]->applied() == after_first);
+
+    for (std::size_t i = 1; i < 3; ++i)
+        nodes[i]->stop();
+}
+
+BOOST_AUTO_TEST_CASE(test_apply_false_aborts_process)
+{
+    const std::string root = raftnode_test_root("fatal_apply");
+    const std::uint16_t port = raftnode_pick_free_ports(1)[0];
+    RaftNodeTestSpec spec =
+        make_raftnode_spec(root, "node", port, raftnode_network_id("fatal_apply"));
+    spec.config.raft.apply_tx_wait_timeout_seconds = 10;
+    write_raftnode_genesis(spec, spec.pubkey, std::set<encryption::pubkey_t> { spec.pubkey });
+
+    const pid_t pid = ::fork();
+    BOOST_REQUIRE_MESSAGE(pid >= 0, "fork failed: " << strerror(errno));
+
+    if (pid == 0)
+    {
+        // Boost.Test's execution monitor catches SIGABRT in the test harness; the child has to
+        // let abort() end it by signal, as it would the production process
+        ::signal(SIGABRT, SIG_DFL);
+        const int devnull = ::open("/dev/null", O_WRONLY);
+        if (devnull >= 0)
+        {
+            ::dup2(devnull, STDOUT_FILENO);
+            ::dup2(devnull, STDERR_FILENO);
+            ::close(devnull);
+        }
+
+        RaftNodeFailingUserNode user;
+        RaftNode node;
+        if (node.init(spec.config) != ErrCode::Success)
+            ::_exit(70);
+        if (node.register_user_node(&user) != ErrCode::Success)
+            ::_exit(71);
+        if (node.run() != ErrCode::Success)
+            ::_exit(72);
+        const bool ready = raftnode_wait_for([&] {
+            const auto leader = node.get_leader();
+            return leader.ok() && *leader == spec.pubkey_hex && node.is_leader();
+        }, std::chrono::seconds(15));
+        if (!ready)
+            ::_exit(73);
+
+        (void)node.process_user_op("fatal-op");
+        ::_exit(78);
+    }
+
+    int status = 0;
+    bool reaped = false;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    while (std::chrono::steady_clock::now() < deadline)
+    {
+        const pid_t got = ::waitpid(pid, &status, WNOHANG);
+        if (got == pid)
+        {
+            reaped = true;
+            break;
+        }
+        if (got < 0 && errno == EINTR)
+            continue;
+        if (got < 0)
+        {
+            const int err = errno;
+            ::kill(pid, SIGKILL);
+            ::waitpid(pid, &status, 0);
+            BOOST_FAIL("waitpid failed: " << strerror(err));
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    if (!reaped)
+    {
+        ::kill(pid, SIGKILL);
+        ::waitpid(pid, &status, 0);
+        BOOST_FAIL("the child did not terminate after apply returned false (killed)");
+    }
+
+    const bool died_from_sigabrt = WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT;
+    const bool exited_with_abort_code =
+        WIFEXITED(status) && WEXITSTATUS(status) == 128 + SIGABRT;
+    BOOST_REQUIRE_MESSAGE(died_from_sigabrt || exited_with_abort_code,
+        "the child did not abort on a false apply: signaled=" << WIFSIGNALED(status)
+        << " signal=" << (WIFSIGNALED(status) ? WTERMSIG(status) : 0)
+        << " exited=" << WIFEXITED(status)
+        << " exit_code=" << (WIFEXITED(status) ? WEXITSTATUS(status) : -1));
 }
 
 BOOST_AUTO_TEST_SUITE_END()

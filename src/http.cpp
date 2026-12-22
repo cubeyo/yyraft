@@ -389,6 +389,7 @@ yyasio::Task<void> P2PStatusHandler::operator()(const nlohmann::json&, nlohmann:
     // keep this list in sync with struct Config (src/config.h) and in the same order,
     // so a new field is obviously missing rather than silently absent
     nlohmann::json config;
+    config["http.enabled"] = status.config.http.enabled;
     config["http.sock_file"] = status.config.http.sock_file;
     config["p2p.network_id"] = status.config.p2p.network_id;
     config["p2p.service_ip"] = status.config.p2p.service_ip;

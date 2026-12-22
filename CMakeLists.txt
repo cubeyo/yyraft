@@ -5,6 +5,8 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
+include(GNUInstallDirs)
+
 # vendored secp256k1: a subset of upstream v0.8.0 (see src/thirdparty/secp256k1), kept
 # exactly as upstream lays it out so secp256k1.c's "../include/..." includes resolve.
 # the recovery module is what secp256k1_ecdsa_recover comes from, and upstream leaves it
@@ -98,3 +100,10 @@ endif()
 add_subdirectory(demo)
 add_subdirectory(tools)
 add_subdirectory(benchmark)
+
+install(TARGETS yyraft secp256k1
+    ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}")
+
+install(FILES
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/include/yyraft.h"
+    DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}")
