@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <set>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -54,9 +55,12 @@ public:
     /// \brief apply a transaction to state machine
     ///        the caller must ensure tx.index == _index + 1
     ///        a user operation lands on the user machine on a worker thread, so this is a coroutine
-    ///        and the caller hands in the scheduler that runs it; a failed user apply aborts the
-    ///        process through LOG_FATAL rather than letting a committed transaction be skipped
-    yyasio::Task<bool> apply(const message::Transaction& tx, yyasio::Scheduler* scheduler);
+    ///        and the caller hands in the scheduler that runs it; a fatal user apply aborts the
+    ///        process through LOG_FATAL rather than letting a committed transaction be skipped.
+    ///        rejected_nonces, when given, receives the nonces of operations the user machine
+    ///        refused non-fatally (ApplyStatus::Rejected); those transactions still land.
+    yyasio::Task<bool> apply(const message::Transaction& tx, yyasio::Scheduler* scheduler,
+        std::set<std::uint32_t>* rejected_nonces = nullptr);
 
     std::uint64_t index() const { assert (is_initialized()); return _index; }
 

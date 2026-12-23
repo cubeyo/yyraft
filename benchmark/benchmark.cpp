@@ -98,12 +98,12 @@ std::string err_code_name(yyraft::ErrCode code)
 class CountingUserNode : public yyraft::UserNode
 {
 public:
-    bool apply(const std::string&) override
+    yyraft::ApplyStatus apply(const std::string&) override
     {
         // State::apply hands the whole transaction to a worker thread, so this runs off the
         // scheduler thread and has to be atomic
         _applied_ops.fetch_add(1, std::memory_order_relaxed);
-        return true;
+        return yyraft::ApplyStatus::Applied;
     }
 
     bool take_snapshot(const std::string&) override { return true; }

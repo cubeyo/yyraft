@@ -50,13 +50,13 @@ public:
         return _ok;
     }
 
-    bool apply(const std::string& encoded_op) override
+    yyraft::ApplyStatus apply(const std::string& encoded_op) override
     {
         std::lock_guard<std::mutex> lock(_mutex);
         if (!_db)
         {
             std::cerr << "RocksUserNode apply: database is not open\n";
-            return false;
+            return yyraft::ApplyStatus::Fatal;
         }
 
         const std::size_t first = encoded_op.find('|');
@@ -66,7 +66,7 @@ public:
         if (first == std::string::npos || second == std::string::npos)
         {
             std::cerr << "RocksUserNode apply: malformed operation: " << encoded_op << "\n";
-            return false;
+            return yyraft::ApplyStatus::Fatal;
         }
 
         const std::string op = encoded_op.substr(0, first);
@@ -75,7 +75,7 @@ public:
         if (key.empty() || (op != "update" && op != "delete"))
         {
             std::cerr << "RocksUserNode apply: unsupported operation: " << encoded_op << "\n";
-            return false;
+            return yyraft::ApplyStatus::Fatal;
         }
 
         rocksdb::WriteOptions write_options;
@@ -86,9 +86,9 @@ public:
         {
             std::cerr << "RocksUserNode apply: RocksDB " << op << " failed: "
                       << st.ToString() << "\n";
-            return false;
+            return yyraft::ApplyStatus::Fatal;
         }
-        return true;
+        return yyraft::ApplyStatus::Applied;
     }
 
     bool take_snapshot(const std::string& snapshot_dir) override

@@ -61,13 +61,13 @@ namespace
 class MockUserNode : public UserNode
 {
 public:
-    bool apply(const std::string& encoded_op) override
+    ApplyStatus apply(const std::string& encoded_op) override
     {
         // the operation arrives on the node's own thread while the test reads what has landed
         // from its own: this list is the one piece of state the two share
         std::lock_guard<std::mutex> lock(_mutex);
         _applied.push_back(encoded_op);
-        return true;
+        return ApplyStatus::Applied;
     }
 
     // the operations this node has applied, in the order they were handed over
@@ -3381,7 +3381,7 @@ RaftNodeTestSpec make_raftnode_spec(const std::string& root, const std::string& 
 class RaftNodeGenesisUserNode : public UserNode
 {
 public:
-    bool apply(const std::string&) override { return true; }
+    ApplyStatus apply(const std::string&) override { return ApplyStatus::Applied; }
     bool take_snapshot(const std::string&) override { return true; }
     bool load_snapshot(const std::string&) override { return true; }
 };
@@ -3496,12 +3496,12 @@ bool raftnode_wait_leader_ready(const RaftNode& node, const RaftNodeTestSpec& sp
 class RaftNodeRecordingUserNode : public UserNode
 {
 public:
-    bool apply(const std::string& encoded_op) override
+    ApplyStatus apply(const std::string& encoded_op) override
     {
         std::lock_guard<std::mutex> lock(_mutex);
         _state.push_back(encoded_op);
         _apply_calls.push_back(encoded_op);
-        return true;
+        return ApplyStatus::Applied;
     }
 
     bool take_snapshot(const std::string& snapshot_dir) override
@@ -3573,9 +3573,45 @@ private:
 class RaftNodeFailingUserNode : public UserNode
 {
 public:
-    bool apply(const std::string&) override { return false; }
+    ApplyStatus apply(const std::string&) override { return ApplyStatus::Fatal; }
     bool take_snapshot(const std::string&) override { return true; }
     bool load_snapshot(const std::string&) override { return true; }
+};
+
+class RaftNodeRejectingUserNode : public UserNode
+{
+public:
+    ApplyStatus apply(const std::string& encoded_op) override
+    {
+        std::lock_guard<std::mutex> lock(_mutex);
+        if (encoded_op.rfind("reject", 0) == 0)
+        {
+            _rejected.push_back(encoded_op);
+            return ApplyStatus::Rejected;
+        }
+        _applied.push_back(encoded_op);
+        return ApplyStatus::Applied;
+    }
+
+    bool take_snapshot(const std::string&) override { return true; }
+    bool load_snapshot(const std::string&) override { return true; }
+
+    std::vector<std::string> applied() const
+    {
+        std::lock_guard<std::mutex> lock(_mutex);
+        return _applied;
+    }
+
+    std::vector<std::string> rejected() const
+    {
+        std::lock_guard<std::mutex> lock(_mutex);
+        return _rejected;
+    }
+
+private:
+    mutable std::mutex _mutex;
+    std::vector<std::string> _applied;
+    std::vector<std::string> _rejected;
 };
 
 } // namespace
@@ -4256,7 +4292,84 @@ BOOST_AUTO_TEST_CASE(test_three_nodes_election_and_failover)
         nodes[i]->stop();
 }
 
-BOOST_AUTO_TEST_CASE(test_apply_false_aborts_process)
+BOOST_AUTO_TEST_CASE(test_apply_rejected_is_nonfatal_and_reports_user_error)
+{
+    const std::string root = raftnode_test_root("rejected_apply");
+    const std::uint16_t port = raftnode_pick_free_ports(1)[0];
+    RaftNodeTestSpec spec =
+        make_raftnode_spec(root, "node", port, raftnode_network_id("rejected_apply"));
+    write_raftnode_genesis(spec, spec.pubkey, std::set<encryption::pubkey_t> { spec.pubkey });
+
+    RaftNodeRejectingUserNode user;
+    RaftNode node;
+    start_raftnode(node, user, spec.config);
+    BOOST_REQUIRE_MESSAGE(raftnode_wait_leader_ready(node, spec),
+        "node never became leader; get_leader="
+        << raftnode_err_name(node.get_leader().code()));
+
+    const auto rejected = node.process_user_op("reject-one");
+    BOOST_REQUIRE_MESSAGE(!rejected.ok(), "a rejected op reported success");
+    BOOST_CHECK_EQUAL(static_cast<int>(rejected.code()),
+        static_cast<int>(ErrCode::UserError));
+    BOOST_CHECK(user.applied().empty());
+
+    const auto applied = node.process_user_op("accept-one");
+    BOOST_REQUIRE_MESSAGE(applied.ok(),
+        "an accepted op after a rejection failed: " << raftnode_err_name(applied.code()));
+    BOOST_CHECK(user.applied() == std::vector<std::string> { "accept-one" });
+    BOOST_CHECK(node.is_leader());
+
+    // Concurrent mixed ops exercise multiple waiters across batched transactions: each caller
+    // must see its own outcome, never another operation's.
+    constexpr int kThreads = 4;
+    constexpr int kOpsPerThread = 6;
+    std::atomic<int> mismatches { 0 };
+    std::vector<std::thread> callers;
+    callers.reserve(kThreads);
+    int expected_applied = 1;
+    int expected_rejected = 1;
+    for (int t = 0; t < kThreads; ++t)
+    {
+        for (int i = 0; i < kOpsPerThread; ++i)
+        {
+            if (((t + i) % 2) == 0)
+                ++expected_rejected;
+            else
+                ++expected_applied;
+        }
+        callers.emplace_back([&node, &mismatches, t] {
+            for (int i = 0; i < kOpsPerThread; ++i)
+            {
+                const bool reject = ((t + i) % 2) == 0;
+                const std::string op = (reject ? "reject-" : "accept-")
+                    + std::to_string(t) + "-" + std::to_string(i);
+                const Result<void> result = node.process_user_op(op);
+                if (reject)
+                {
+                    if (result.ok() || result.code() != ErrCode::UserError)
+                        ++mismatches;
+                }
+                else if (!result.ok())
+                {
+                    ++mismatches;
+                }
+            }
+        });
+    }
+    for (auto& caller : callers)
+        caller.join();
+    BOOST_CHECK_EQUAL(mismatches.load(), 0);
+    BOOST_CHECK_EQUAL(static_cast<int>(user.applied().size()), expected_applied);
+    BOOST_CHECK_EQUAL(static_cast<int>(user.rejected().size()), expected_rejected);
+    BOOST_CHECK(node.is_leader());
+
+    const auto final_op = node.process_user_op("accept-final");
+    BOOST_REQUIRE_MESSAGE(final_op.ok(),
+        "node stopped applying after rejections: " << raftnode_err_name(final_op.code()));
+    node.stop();
+}
+
+BOOST_AUTO_TEST_CASE(test_apply_fatal_aborts_process)
 {
     const std::string root = raftnode_test_root("fatal_apply");
     const std::uint16_t port = raftnode_pick_free_ports(1)[0];
@@ -4326,14 +4439,14 @@ BOOST_AUTO_TEST_CASE(test_apply_false_aborts_process)
     {
         ::kill(pid, SIGKILL);
         ::waitpid(pid, &status, 0);
-        BOOST_FAIL("the child did not terminate after apply returned false (killed)");
+        BOOST_FAIL("the child did not terminate after apply returned Fatal (killed)");
     }
 
     const bool died_from_sigabrt = WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT;
     const bool exited_with_abort_code =
         WIFEXITED(status) && WEXITSTATUS(status) == 128 + SIGABRT;
     BOOST_REQUIRE_MESSAGE(died_from_sigabrt || exited_with_abort_code,
-        "the child did not abort on a false apply: signaled=" << WIFSIGNALED(status)
+        "the child did not abort on a fatal apply: signaled=" << WIFSIGNALED(status)
         << " signal=" << (WIFSIGNALED(status) ? WTERMSIG(status) : 0)
         << " exited=" << WIFEXITED(status)
         << " exit_code=" << (WIFEXITED(status) ? WEXITSTATUS(status) : -1));

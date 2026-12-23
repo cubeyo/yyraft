@@ -267,10 +267,21 @@ private:
     int _err = 0;
 };
 
+/// \brief the outcome of one user operation applied by UserNode
+/// Rejected is a non-fatal business refusal: the operation did not change the user state, the
+/// transaction still lands in raft, and the process_user_op caller receives ErrCode::UserError.
+/// Fatal aborts the process as a state-machine failure, as a false apply used to do.
+enum class ApplyStatus : std::uint8_t
+{
+    Applied = 0,
+    Rejected,
+    Fatal,
+};
+
 class UserNode
 {
 public:
-    virtual bool apply(const std::string& encoded_op) = 0;
+    virtual ApplyStatus apply(const std::string& encoded_op) = 0;
     virtual bool take_snapshot(const std::string& snapshot_dir) = 0;
     virtual bool load_snapshot(const std::string& snapshot_dir) = 0;
 };
@@ -304,8 +315,9 @@ public:
     /// Safe to call from multiple threads. Returns framework errors (Invalid when the state is not
     /// initialized or this node is not leader, Busy when the submit queue is full, Timeout when the
     /// apply wait expires with the outcome unknown, NotRunning while stopping, NotLeader when
-    /// leadership is lost before submission, Failed/NotApplied when the transaction did not land).
-    /// A false return from UserNode::apply is a fatal state machine failure inside raft.
+    /// leadership is lost before submission, Failed/NotApplied when the transaction did not land,
+    /// UserError when UserNode::apply returned ApplyStatus::Rejected).
+    /// ApplyStatus::Fatal is a fatal state machine failure inside raft.
     Result<void> process_user_op(const std::string& encoded_op);
 
     /// \brief request a one-shot connection attempt to another p2p peer

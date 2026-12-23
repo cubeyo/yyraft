@@ -1104,13 +1104,14 @@ void Node::drain_apply_tx_queue(ErrCode err)
     const auto result = detail::to_result(err);
     for (auto& [tx_info, waiters] : _apply_tx_waiters)
     {
-        for (auto* event : std::get<1>(waiters))
+        for (auto& [nonce, event] : std::get<1>(waiters))
             event->set(result);
     }
     _apply_tx_waiters.clear();
 }
 
-void Node::on_transaction_applied(const message::Transaction& tx, bool landed)
+void Node::on_transaction_applied(const message::Transaction& tx, bool landed,
+    const std::set<std::uint32_t>& rejected_nonces)
 {
     if (_apply_tx_waiters.empty())
         return;
@@ -1133,8 +1134,14 @@ void Node::on_transaction_applied(const message::Transaction& tx, bool landed)
             err = ErrCode::NotApplied;
         }
 
-        for (auto* event : std::get<1>(waiters))
-            event->set(detail::to_result(err));
+        for (const auto& [nonce, event] : std::get<1>(waiters))
+        {
+            const ErrCode waiter_err =
+                err == ErrCode::Success && rejected_nonces.contains(nonce)
+                ? ErrCode::UserError
+                : err;
+            event->set(detail::to_result(waiter_err));
+        }
 
         _apply_tx_waiters.erase(_apply_tx_waiters.begin());
     }
@@ -1159,7 +1166,7 @@ void Node::cleanup_timeout_waiters()
         if (std::get<0>(iter->second) >= deadline)
             break;
 
-        for (auto* event : std::get<1>(iter->second))
+        for (auto& [nonce, event] : std::get<1>(iter->second))
         {
             event->set(detail::to_result(ErrCode::Timeout));
             ++timed_out;
@@ -1227,7 +1234,7 @@ void Node::leader_build_transactions(std::uint64_t index)
         message::pack(pack_stream, static_cast<std::uint32_t>(0));
 
         std::vector<SubmitOpQueuedEvent*> submitted_events;
-        std::vector<ApplyTxEvent*> applied_events;
+        std::vector<std::pair<std::uint32_t, ApplyTxEvent*>> applied_waiters;
 
         std::streamoff packed_end = pack_stream.tellp();
         while (!_submit_queue.empty())
@@ -1271,7 +1278,8 @@ void Node::leader_build_transactions(std::uint64_t index)
             
             if (item->applied_event)
             {
-                applied_events.push_back(item->applied_event);
+                const auto& user_op = std::get<message::UserOp>(*tx.operations.rbegin());
+                applied_waiters.emplace_back(user_op.nonce, item->applied_event);
             }
 
             if (std::holds_alternative<message::RaftOp>(*tx.operations.rbegin()))
@@ -1305,15 +1313,16 @@ void Node::leader_build_transactions(std::uint64_t index)
         // operator[] on purpose: a default-constructed time_point is the epoch, which the cleanup
         // loop would read as a wait that expired long ago
         const auto registered_at = std::chrono::steady_clock::now();
-        for (auto* applied_event : applied_events)
+        for (const auto& [nonce, applied_event] : applied_waiters)
         {
             // the operations packed into one transaction share a single entry: the transaction is
             // answered once, so its waiters are appended to whatever the entry already holds. an
             // entry for this tx_info already exists whenever the transaction carries more than one
-            // operation of this caller
+            // operation of this caller. each waiter carries its op's nonce so a non-fatal
+            // rejection can be reported only to the caller whose operation was refused.
             auto iter = _apply_tx_waiters.try_emplace(
-                tx_info, registered_at, std::deque<ApplyTxEvent*>{});
-            std::get<1>(iter.first->second).push_back(applied_event);
+                tx_info, registered_at, std::deque<ApplyTxWaiter>{});
+            std::get<1>(iter.first->second).emplace_back(nonce, applied_event);
         }
         index++;
     }
@@ -2382,8 +2391,9 @@ yyasio::Task<size_t> Node::try_apply_transaction()
                 ("Event", "ApplyTransaction")
                 ("Tx", tool::tx_to_str(*tx));
             const encryption::pubkey_t leader_before = _state.leader();
-            bool landed = co_await _state.apply(*tx, _scheduler);
-            on_transaction_applied(*tx, landed);
+            std::set<std::uint32_t> rejected_nonces;
+            bool landed = co_await _state.apply(*tx, _scheduler, &rejected_nonces);
+            on_transaction_applied(*tx, landed, rejected_nonces);
             if (_state.leader() != leader_before)
                 _leader_hb_arrival_ts = std::chrono::steady_clock::now();
         }

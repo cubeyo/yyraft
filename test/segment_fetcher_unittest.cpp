@@ -290,10 +290,10 @@ public:
     static constexpr const char* kBalanceFileName = "balance.dat";
     static constexpr const char* kLedgerFileName = "ledger.dat";
 
-    bool apply(const std::string& encoded_op) override
+    yyraft::ApplyStatus apply(const std::string& encoded_op) override
     {
         _applied_ops.push_back(encoded_op);
-        return true;
+        return yyraft::ApplyStatus::Applied;
     }
 
     bool take_snapshot(const std::string& snapshot_dir) override

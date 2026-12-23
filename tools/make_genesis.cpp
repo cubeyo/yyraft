@@ -35,7 +35,10 @@ namespace
 class EmptyUserNode : public yyraft::UserNode
 {
 public:
-    bool apply(const std::string&) override { return true; }
+    yyraft::ApplyStatus apply(const std::string&) override
+    {
+        return yyraft::ApplyStatus::Applied;
+    }
     bool load_snapshot(const std::string&) override { return true; }
     bool take_snapshot(const std::string&) override { return true; }
 };

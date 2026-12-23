@@ -15,7 +15,8 @@ namespace yyraft
 namespace raft
 {
 
-yyasio::Task<bool> State::apply(const message::Transaction& tx, yyasio::Scheduler* scheduler)
+yyasio::Task<bool> State::apply(const message::Transaction& tx, yyasio::Scheduler* scheduler,
+    std::set<std::uint32_t>* rejected_nonces)
 {
     assert (is_initialized());
     assert (tx.index == _index + 1);
@@ -55,18 +56,24 @@ yyasio::Task<bool> State::apply(const message::Transaction& tx, yyasio::Schedule
     // framework's run_in_thread handles safely.
     if (!pending.empty())
     {
+        std::vector<std::uint32_t> rejected;
         auto [thread_ret, worker_answer] = co_await yyasio::run_in_thread<bool>(
-            scheduler, [this, &pending]() {
+            scheduler, [this, &pending, &rejected]() {
                 for (const auto& entry : pending)
                 {
-                    if (!_user_node->apply(*std::get<2>(entry)))
+                    const ApplyStatus status = _user_node->apply(*std::get<2>(entry));
+                    if (status == ApplyStatus::Fatal)
                         return false;
+                    if (status == ApplyStatus::Rejected)
+                        rejected.push_back(static_cast<std::uint32_t>(std::get<0>(entry)));
                 }
                 return true;
             });
         // a committed transaction cannot be skipped: the user machine may already hold part of it
-        // and every later transaction is defined against its result. A hand-off error or a failed
+        // and every later transaction is defined against its result. A hand-off error or a fatal
         // user-node apply is fatal; the node restarts and rebuilds from snapshot plus journal.
+        // A non-fatal rejection is part of the transaction's outcome: it mutates nothing, the
+        // transaction still lands, and its waiter is answered with UserError.
         if (thread_ret != yyasio::YYASIO_OK || !worker_answer)
         {
             LOG_FATAL(sLogger)
@@ -76,6 +83,8 @@ yyasio::Task<bool> State::apply(const message::Transaction& tx, yyasio::Schedule
                 ("ThreadError", tool::yyasio_error_name(thread_ret))
                 ("Answer", worker_answer);
         }
+        if (rejected_nonces != nullptr)
+            rejected_nonces->insert(rejected.begin(), rejected.end());
         // record the nonces only after every operation has landed
         for (const auto& entry : pending)
         {

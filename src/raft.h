@@ -650,14 +650,16 @@ private:
         ApplyTxEvent* applied_event = nullptr;
     };
     std::deque<std::unique_ptr<SubmitItem>> _submit_queue;
-    std::map<message::TxInfo, 
-        std::tuple<std::chrono::steady_clock::time_point, std::deque<ApplyTxEvent*>>,
+    using ApplyTxWaiter = std::pair<std::uint32_t, ApplyTxEvent*>;
+    std::map<message::TxInfo,
+        std::tuple<std::chrono::steady_clock::time_point, std::deque<ApplyTxWaiter>>,
         message::TxInfoCmp> _apply_tx_waiters;
 
     yyasio::Task<SubmitOpResult> submit_op(message::Transaction::op_type&& op, ApplyTxEvent* applied_event = nullptr);
     void drain_submit_queue(ErrCode err);
     void drain_apply_tx_queue(ErrCode err);
-    void on_transaction_applied(const message::Transaction& tx_info, bool landed);
+    void on_transaction_applied(const message::Transaction& tx_info, bool landed,
+        const std::set<std::uint32_t>& rejected_nonces);
 
     /// \brief sign every transaction <cache> holds, the votes a restored journal stands for
     void resign_cache(TransactionCache* cache);

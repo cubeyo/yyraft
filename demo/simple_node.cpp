@@ -59,7 +59,7 @@ public:
         }
     }
 
-    bool apply(const std::string& encoded_op) override
+    yyraft::ApplyStatus apply(const std::string& encoded_op) override
     {
         std::lock_guard<std::mutex> lock(_mutex);
         const int fd = ::open(kUserFile, O_WRONLY | O_APPEND | O_CREAT, 0644);
@@ -67,7 +67,7 @@ public:
         {
             std::cerr << "DummyUserNode apply: open " << kUserFile
                       << ": " << std::strerror(errno) << "\n";
-            return false;
+            return yyraft::ApplyStatus::Fatal;
         }
 
         std::string payload = encoded_op;
@@ -77,10 +77,10 @@ public:
             std::cerr << "DummyUserNode apply: write " << kUserFile
                       << ": " << std::strerror(errno) << "\n";
             ::close(fd);
-            return false;
+            return yyraft::ApplyStatus::Fatal;
         }
         ::close(fd);
-        return true;
+        return yyraft::ApplyStatus::Applied;
     }
 
     bool take_snapshot(const std::string& snapshot_dir) override
